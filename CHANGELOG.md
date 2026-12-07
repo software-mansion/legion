@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `Legion.Telemetry.attach_default_logger/1` no longer crashes and detaches on an agent whose `model` is a `{provider, model, options}` tuple, and logs only its provider and model
+
 ## v0.7.0 - 2026-11-17
 
 ### Highlights

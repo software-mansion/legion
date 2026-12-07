@@ -42,7 +42,11 @@ defmodule Legion.Agent do
 
     - `config/0` - agent-level configuration merged with application config and
       call-time opts. Defaults to `%{}`. Available keys:
-      - `model` - LLM model identifier (default: `"openai:gpt-5.6-luna"`)
+      - `model` - LLM model identifier (default: `"openai:gpt-5.6-luna"`). A
+        `{provider, model, options}` tuple, such as
+        `{:openai, "gpt-5.6-luna", reasoning_effort: :low}`, uses `options` as
+        defaults for every LLM request the agent makes. Only ReqLLM generation
+        options apply, and Legion's own `:telemetry` option takes precedence
       - `sandbox` - a `Legion.Sandbox` module that validates and evaluates the
         code the agent writes. `Legion.Sandbox.Lua` (the default) evaluates Lua
         in a pure-Elixir VM where only bridged tool functions can reach the

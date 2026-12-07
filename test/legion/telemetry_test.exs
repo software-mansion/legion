@@ -17,6 +17,44 @@ defmodule Legion.TelemetryTest do
 
       assert log =~ "unhandled event"
     end
+
+    test "logs a model given as a tuple without its options" do
+      model = {:openai, "gpt-5.6-luna", base_url: "https://user:secret@llm.test/v1"}
+
+      log =
+        capture_log(fn ->
+          Legion.Telemetry.handle_event(
+            [:legion, :llm, :request, :start],
+            %{},
+            %{model: model, message_count: 2},
+            level: :info
+          )
+        end)
+
+      assert log =~ "llm:start openai:gpt-5.6-luna messages=2"
+      refute log =~ "secret"
+    end
+
+    test "logs a model given as a map without its other fields" do
+      model = %{
+        provider: :openai,
+        model: "gpt-5.6-luna",
+        base_url: "https://user:secret@llm.test"
+      }
+
+      log =
+        capture_log(fn ->
+          Legion.Telemetry.handle_event(
+            [:legion, :llm, :request, :start],
+            %{},
+            %{model: model, message_count: 2},
+            level: :info
+          )
+        end)
+
+      assert log =~ "llm:start openai messages=2"
+      refute log =~ "secret"
+    end
   end
 
   describe "capture_context/0" do

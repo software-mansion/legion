@@ -95,6 +95,8 @@ defmodule Legion.Telemetry do
 
   require Logger
 
+  alias Legion.OpenTelemetry.Attributes
+
   @handler_id "legion-default-logger"
 
   @doc """
@@ -327,17 +329,23 @@ defmodule Legion.Telemetry do
   end
 
   def handle_event([:legion, :llm, :request, :start], _measurements, meta, opts) do
-    log(opts, meta, "    llm:start #{meta.model} messages=#{meta.message_count}")
+    log(opts, meta, "    llm:start #{model_label(meta.model)} messages=#{meta.message_count}")
   end
 
   def handle_event([:legion, :llm, :request, :stop], measurements, meta, opts) do
     ms = System.convert_time_unit(measurements.duration, :native, :millisecond)
-    log(opts, meta, "    llm:stop #{meta.model} #{ms}ms")
+    log(opts, meta, "    llm:stop #{model_label(meta.model)} #{ms}ms")
   end
 
   def handle_event([:legion, :llm, :request, :exception], measurements, meta, opts) do
     ms = System.convert_time_unit(measurements.duration, :native, :millisecond)
-    log(opts, meta, "    llm:exception #{meta.model} #{inspect(meta.reason)} #{ms}ms", :error)
+
+    log(
+      opts,
+      meta,
+      "    llm:exception #{model_label(meta.model)} #{inspect(meta.reason)} #{ms}ms",
+      :error
+    )
   end
 
   def handle_event([:legion, :sandbox, :eval, :start], _measurements, meta, opts) do
@@ -431,6 +439,19 @@ defmodule Legion.Telemetry do
   defp color_for(agent_id) do
     index = :erlang.phash2(agent_id, length(@colors))
     Enum.at(@colors, index)
+  end
+
+  # A spec other than a string can carry credentials in its options, so only
+  # the provider and model name are logged.
+  defp model_label(model) when is_binary(model), do: model
+
+  defp model_label(model) do
+    case {Attributes.provider_name(model), Attributes.model_name(model)} do
+      {nil, nil} -> "custom model"
+      {nil, name} -> name
+      {provider, nil} -> provider
+      {provider, name} -> "#{provider}:#{name}"
+    end
   end
 
   defp short(module) when is_atom(module) do
