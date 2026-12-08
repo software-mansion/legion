@@ -22,6 +22,12 @@ invoke_agent MyApp.ResearchAgent
 - `chat <model>` is one LLM request from
   [ReqLLM's OpenTelemetry bridge](https://hexdocs.pm/req_llm/ReqLLM.OpenTelemetry.html),
   which Legion attaches: token usage, finish reasons, cost.
+  `gen_ai.usage.cache_read.input_tokens` and
+  `gen_ai.usage.cache_creation.input_tokens` count the prompt tokens read
+  from and written to the provider's cache. For Claude (on Anthropic,
+  Bedrock, Vertex or Azure) and Bedrock Converse models,
+  `gen_ai.usage.input_tokens` leaves these out, so it is smaller than the
+  input count of Legion's usage entry, which includes them.
 - `execute_tool sandbox` is one code evaluation. A failed one has `error.type`
   `runtime`, `timeout`, `crash`, `limit` or `guard_denied`.
 

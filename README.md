@@ -142,7 +142,7 @@ config :legion, :config, %{model: "openai:gpt-5.6-luna", max_iterations: 10}
 def config, do: %{model: "google:gemini-3.5-flash", max_iterations: 5}
 ```
 
-`model` is a `provider:model` string, and any [ReqLLM](https://hexdocs.pm/req_llm) provider works, [local models](https://hexdocs.pm/legion/local_llms.html) included. To set request options such as reasoning effort, give a tuple instead: `{:openai, "gpt-5.6-luna", reasoning_effort: :low}`. See [`Legion.Agent`](https://hexdocs.pm/legion/Legion.Agent.html) for the other options and callbacks, like `system_prompt/0` and `output_schema/0` (structured output).
+`model` is a `provider:model` string, and any [ReqLLM](https://hexdocs.pm/req_llm) provider works, [local models](https://hexdocs.pm/legion/local_llms.html) included. To set request options such as reasoning effort, give a tuple instead: `{:openai, "gpt-5.6-luna", reasoning_effort: :low}`. Requests to Claude mark cache breakpoints, so each step of a turn reads the system prompt and the conversation so far from the provider's cache; OpenAI, Gemini and Amazon Nova cache them on their own. See [`Legion.Agent`](https://hexdocs.pm/legion/Legion.Agent.html) for the other options and callbacks, like `system_prompt/0` and `output_schema/0` (structured output).
 
 ## Guides
 
