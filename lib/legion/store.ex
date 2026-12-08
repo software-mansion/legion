@@ -61,6 +61,11 @@ defmodule Legion.Store do
   the system prompt) of the assistant message it produced, or `nil` when the
   response had no usable object, and `"evals" => 1` when the request's action
   ran code. Entries saved by Legion 0.5.0 have no `"message_index"`.
+  An entry's `"input_tokens"` and `"total_tokens"` count the whole prompt,
+  cache reads and writes included, whatever the provider: where the response
+  left the cache out, as it does for Claude (on Anthropic, Bedrock, Vertex or
+  Azure) and Bedrock Converse, Legion adds it in and sets
+  `"input_includes_cached" => true`.
   Usage is saved with the turn's final snapshot, and with every step
   checkpoint under `:step` persistence.
   Tracking is enabled by default. Disable it globally before starting an agent:

@@ -46,7 +46,19 @@ defmodule Legion.Agent do
         `{provider, model, options}` tuple, such as
         `{:openai, "gpt-5.6-luna", reasoning_effort: :low}`, uses `options` as
         defaults for every LLM request the agent makes. Only ReqLLM generation
-        options apply, and Legion's own `:telemetry` option takes precedence
+        options apply, and Legion's own `:telemetry` option takes precedence.
+        Requests to Claude (on Anthropic, Bedrock, Vertex, Azure and
+        OpenRouter) mark the system prompt and the last message as cache
+        breakpoints, with the provider's default five-minute cache lifetime.
+        On Bedrock, only Claude models that ReqLLM's catalog lists with a
+        cache-read price get them; Amazon Nova relies on Bedrock's implicit
+        caching. Legion adds none when
+        a message part carries its own `cache_control` metadata, or when the
+        tuple's `provider_options` or
+        `config :req_llm, <provider>, provider_options:` set an option that
+        places breakpoints: `anthropic_prompt_cache`, `anthropic_prompt_cache_ttl`,
+        `anthropic_cache_messages`, `prompt_cache`, `prompt_cache_ttl` or
+        `cache_messages`
       - `sandbox` - a `Legion.Sandbox` module that validates and evaluates the
         code the agent writes. `Legion.Sandbox.Lua` (the default) evaluates Lua
         in a pure-Elixir VM where only bridged tool functions can reach the
