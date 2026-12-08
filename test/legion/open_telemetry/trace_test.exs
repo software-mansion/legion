@@ -244,6 +244,50 @@ defmodule Legion.OpenTelemetry.TraceTest do
       refute_receive {:span, span(name: "conversation " <> _)}, 100
     end
 
+    test "a cancelled turn is exported as cancelled, and the next turn joins the conversation",
+         %{pid: pid} do
+      test_pid = self()
+      {:ok, requests} = Agent.start_link(fn -> 0 end)
+
+      stub(ReqLLM, :generate_object, fn _model, _messages, _schema, opts ->
+        if Agent.get_and_update(requests, &{&1, &1 + 1}) == 0 do
+          send(test_pid, :llm_waiting)
+          Process.sleep(:infinity)
+        end
+
+        LLMStub.answer(return("done"), opts)
+      end)
+
+      ref = make_ref()
+      turn = Task.async(fn -> Legion.call(pid, "hi", ref: ref) end)
+      assert_receive :llm_waiting
+      assert :ok = Legion.cancel(pid, ref)
+      assert {:cancel, :cancelled} = Task.await(turn)
+      assert {:ok, "done"} = Legion.call(pid, "again")
+
+      assert_receive {:span,
+                      span(
+                        name: "conversation Legion.Test.Support.MathAgent",
+                        span_id: conversation
+                      )}
+
+      assert_receive {:span,
+                      span(
+                        name: "invoke_agent Legion.Test.Support.MathAgent",
+                        parent_span_id: ^conversation,
+                        status: {:status, :error, "cancelled"}
+                      )}
+
+      assert_receive {:span,
+                      span(
+                        name: "invoke_agent Legion.Test.Support.MathAgent",
+                        parent_span_id: ^conversation,
+                        status: status
+                      )}
+
+      refute match?({:status, :error, _}, status)
+    end
+
     test "a turn called under a span nests there instead", %{pid: pid} do
       outer_id =
         Tracer.with_span "request" do

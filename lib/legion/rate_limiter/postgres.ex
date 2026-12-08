@@ -81,7 +81,9 @@ defmodule Legion.RateLimiter.Postgres do
 
   `:max_tokens` is evaluated from recorded `"total_tokens"` usage whose `"at"`
   timestamp falls inside the policy's window; once that total reaches the
-  configured maximum, later calls raise.
+  configured maximum, later calls raise. An LLM request `Legion.cancel/2` cut
+  off reports no usage, so its turn records an estimate of the request's input
+  instead, an entry marked `"estimated" => true`, and it counts like any other.
 
   `:max_evals` is evaluated the same way from recorded `"evals"` usage.
 

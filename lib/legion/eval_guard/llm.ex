@@ -36,7 +36,7 @@ defmodule Legion.EvalGuard.LLM do
   rule that a broken guard denies.
   """
 
-  alias Legion.Executor
+  alias Legion.{Cancellation, Executor}
 
   @default_policy """
   Deny code that acts on the machine or the runtime instead of the task:
@@ -100,9 +100,11 @@ defmodule Legion.EvalGuard.LLM do
       Executor.message(:user, code)
     ]
 
-    case ReqLLM.generate_object(model, messages, @verdict_schema,
-           telemetry: Executor.telemetry_opts()
-         ) do
+    telemetry = Executor.telemetry_opts()
+
+    case Cancellation.run(fn ->
+           ReqLLM.generate_object(model, messages, @verdict_schema, telemetry: telemetry)
+         end) do
       {:ok, %{object: %{"verdict" => "allow"}}} -> :allow
       {:ok, %{object: %{"verdict" => "deny", "reason" => reason}}} -> {:deny, reason}
       {:ok, response} -> {:deny, "the review returned #{inspect(response)}"}

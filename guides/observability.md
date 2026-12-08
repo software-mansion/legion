@@ -30,7 +30,13 @@ and `gen_ai.conversation.id` (the agent id). Every span carries `session.id`:
 the id of the agent the conversation is with, shared by the sub-agents its
 turns call. Retries (`legion.retry`) and eval guard
 denials (`legion.eval_guard.denied`) are span events; a cancelled turn sets
-`legion.cancel.reason` and an error status.
+`legion.cancel.reason` and an error status. `Legion.cancel/2` ends Legion's
+own spans of the turn it stops with `error.type` `cancelled`; the `chat` span
+of the LLM request it cuts off is not exported, and ReqLLM keeps that span's
+entry, a few hundred bytes, in its table of requests in flight. A host that
+cancels often can clear those entries from a periodic job with
+`ReqLLM.OpenTelemetry.prune_stale_spans(Legion.OpenTelemetry.req_llm_handler_id(), ttl_ms)`,
+with a `ttl_ms` longer than its slowest LLM request.
 
 The trace follows the work across processes: a turn started under a Phoenix
 request, an Oban job or any other current span nests under it, through

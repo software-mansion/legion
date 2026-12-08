@@ -16,6 +16,8 @@ defmodule Legion.Sandbox.Runner do
       accepts (default: `:low`, so generated code yields to the rest of the node)
   """
 
+  require Legion.Cancellation, as: Cancellation
+
   alias Legion.Telemetry
 
   # Generated code runs with a memory budget by default
@@ -30,10 +32,13 @@ defmodule Legion.Sandbox.Runner do
   `eval_fun` must return `{:ok, {value, bindings}}` or `{:error, reason}`;
   that result is passed through. The runner adds `{:error, :timeout}`,
   `{:error, reason}` for exceeded limits, and `{:error, {:process_crashed,
-  reason}}` for crashes.
+  reason}}` for crashes. While it waits, a `Legion.cancel/2` of the turn the
+  evaluation belongs to kills the evaluation and unwinds the turn; once the
+  turn is cancelled, nothing starts.
   """
   def run(eval_fun, timeout_ms, limits \\ [])
       when is_function(eval_fun, 0) and (is_integer(timeout_ms) or timeout_ms == :infinity) do
+    Cancellation.throw_if_cancelled()
     parent = self()
     callers = [parent | Process.get(:"$callers", [])]
 
@@ -98,6 +103,10 @@ defmodule Legion.Sandbox.Runner do
 
       {:DOWN, ^ref, :process, _pid, reason} ->
         {:error, {:process_crashed, reason}}
+
+      call when Cancellation.call?(call) ->
+        Cancellation.interrupt(call, fn -> kill(pid, ref) end)
+        await_result(pid, ref, deadline, max_reductions, max_heap_bytes)
     after
       wait_ms(deadline, polling?(max_reductions, max_heap_bytes)) ->
         reductions = reductions_over_budget(pid, max_reductions)
