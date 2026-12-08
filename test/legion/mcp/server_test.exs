@@ -135,6 +135,18 @@ defmodule Legion.MCP.ServerTest do
     use Legion.MCP.Server, agent: SlowAgent, name: "anonymous-slow", version: "0.1.0"
   end
 
+  defmodule ForgetfulSlowAgent do
+    @moduledoc "Agent whose tool can outlast the transport, and whose variables do not persist."
+    use Legion.Agent
+
+    def tools, do: [Legion.Test.Support.SlowTool]
+    def config, do: %{binding_scope: :iteration}
+  end
+
+  defmodule ForgetfulSlowMCP do
+    use Legion.MCP.Server, agent: ForgetfulSlowAgent, name: "forgetful-slow", version: "0.1.0"
+  end
+
   defmodule SharedSlowMCP do
     use Legion.MCP.Server, agent: SlowAgent, name: "shared-slow", version: "0.1.0"
 
@@ -238,6 +250,7 @@ defmodule Legion.MCP.ServerTest do
     start_supervised!(MemoryStore)
     start_supervised!({DynamicSupervisor, name: Legion.AgentSupervisor, strategy: :one_for_one})
     start_supervised!({Registry, keys: :duplicate, name: Legion.MCP.Sessions})
+    start_supervised!(Legion.MCP.Admission)
     :ok
   end
 
@@ -246,21 +259,40 @@ defmodule Legion.MCP.ServerTest do
     %Frame{context: context}
   end
 
+  # A request under the stateless protocol, which Anubis's HTTP transport
+  # serves in a session of its own. `admission` is what `Legion.MCP.Plug`
+  # assigns.
+  defp stateless_frame(admission \\ nil, auth \\ nil) do
+    context = %Context{
+      session_id: "request-#{System.unique_integer([:positive])}",
+      client_info: %{},
+      auth: auth,
+      remote_ip: {127, 0, 0, 1},
+      protocol_module: Anubis.Protocol.V2026_07_28
+    }
+
+    frame = %Frame{context: context}
+    if admission, do: Frame.assign(frame, :legion_mcp_admission, admission), else: frame
+  end
+
+  defp handle(text),
+    do: Regex.run(~r/Agent handle: ([A-Za-z0-9_-]+)\./, text, capture: :all_but_first)
+
   defp initialized(server, frame) do
     {:ok, frame} = server.init(%{}, frame)
     frame
   end
 
-  defp repl(server, frame, code) do
+  defp repl(server, frame, code, arguments \\ %{}) do
     request = %{
       "method" => "tools/call",
-      "params" => %{"name" => "repl", "arguments" => %{"code" => code}}
+      "params" => %{"name" => "repl", "arguments" => Map.put(arguments, "code", code)}
     }
 
-    {:reply, %{"content" => [%{"text" => text}], "isError" => error?}, %Frame{} = frame} =
+    {:reply, %{"content" => content, "isError" => error?}, %Frame{} = frame} =
       Handlers.handle(request, server, frame)
 
-    {error?, text, frame}
+    {error?, Enum.map_join(content, "\n", & &1["text"]), frame}
   end
 
   defp wait_for_anonymous_agent(frame) do
@@ -269,6 +301,29 @@ defmodule Legion.MCP.ServerTest do
         Process.sleep(1)
         wait_for_anonymous_agent(frame)
       )
+  end
+
+  defp only_agent do
+    case DynamicSupervisor.which_children(Legion.AgentSupervisor) do
+      [{_id, pid, _type, _modules}] ->
+        pid
+
+      [] ->
+        Process.sleep(1)
+        only_agent()
+    end
+  end
+
+  # The eval starts only once the call has set up the agent's watcher.
+  defp wait_until_evaluating(agent) do
+    with {:current_stacktrace, stacktrace} <- Process.info(agent, :current_stacktrace),
+         true <- List.keymember?(stacktrace, Legion.Sandbox.Runner, 0) do
+      :ok
+    else
+      _starting ->
+        Process.sleep(1)
+        wait_until_evaluating(agent)
+    end
   end
 
   defp wait_until_busy(agent_id) do
@@ -500,11 +555,6 @@ defmodule Legion.MCP.ServerTest do
       assert_received {^ref, [:legion, :mcp, :call, :start],
                        %{agent_id: "mcp:user:alice", tool: nil}}
     end
-
-    test "refuses before the session is initialized" do
-      assert {true, text, _frame} = help(MathMCP, frame(), %{})
-      assert text =~ "not initialized"
-    end
   end
 
   describe "session tool_docs" do
@@ -689,7 +739,7 @@ defmodule Legion.MCP.ServerTest do
         send(test, {:agent, Server.anonymous_agent(frame)})
       end)
 
-      assert_receive {:agent, {pid, _agent_id}}
+      assert_receive {:agent, {pid, _agent_id}}, 1_000
       ref = Process.monitor(pid)
       assert_receive {:DOWN, ^ref, :process, ^pid, _reason}
     end
@@ -731,9 +781,156 @@ defmodule Legion.MCP.ServerTest do
       assert_received {^ref, [:legion, :mcp, :call, :stop], %{success: false, error: ^error}}
     end
 
-    test "a call before the handshake is a tool error" do
-      assert {true, "Session is not initialized" <> _, _frame} =
-               repl(MathMCP, frame(), "return 1")
+    test "a client of 2026-07-28 over stdio, which never runs init/2, keeps its session's agent" do
+      context = %Context{
+        session_id: "stdio",
+        client_info: %{},
+        protocol_module: Anubis.Protocol.V2026_07_28
+      }
+
+      frame = %Frame{context: context}
+
+      assert {false, _text, frame} = repl(MathMCP, frame, "x = 5")
+      assert {false, text, frame} = repl(MathMCP, frame, "return x")
+      assert text =~ "5"
+      assert {false, _text, _frame} = help(MathMCP, frame, %{})
+      assert {_pid, _agent_id} = Server.anonymous_agent(frame)
+    end
+  end
+
+  describe "agent handles" do
+    test "the call that starts an anonymous agent names it, and another session reaches it so" do
+      first = initialized(MathMCP, frame("first"))
+      second = initialized(MathMCP, frame("second"))
+
+      assert {false, text, first} = repl(MathMCP, first, "x = 40")
+      assert [handle] = handle(text)
+      assert {false, text, _first} = repl(MathMCP, first, "return x")
+      refute text =~ "Agent handle"
+
+      assert {false, text, _second} = repl(MathMCP, second, "return x + 2", %{"agent" => handle})
+      assert text =~ "42"
+      refute text =~ "Agent handle"
+    end
+
+    test "an unknown handle is a tool error and starts no agent" do
+      frame = initialized(MathMCP, frame())
+
+      assert {true, text, frame} = repl(MathMCP, frame, "return 1", %{"agent" => "unknown"})
+      assert text =~ "No agent with this handle is running here."
+      assert Server.anonymous_agent(frame) == nil
+      assert %{active: 0} = DynamicSupervisor.count_children(Legion.AgentSupervisor)
+    end
+
+    test "serves only the token subject it was issued to" do
+      alice = initialized(MathMCP, frame("first", %{sub: "alice"}))
+      alice_again = initialized(MathMCP, frame("second", %{"sub" => "alice"}))
+      bob = initialized(MathMCP, frame("third", %{sub: "bob"}))
+      nobody = initialized(MathMCP, frame("fourth"))
+
+      {false, text, _alice} = repl(MathMCP, alice, "x = 7")
+      [handle] = handle(text)
+
+      for frame <- [bob, nobody] do
+        assert {true, "No agent with this handle" <> _, _frame} =
+                 repl(MathMCP, frame, "return x", %{"agent" => handle})
+      end
+
+      assert {false, text, _alice_again} =
+               repl(MathMCP, alice_again, "return x", %{"agent" => handle})
+
+      assert text =~ "7"
+    end
+
+    test "a token without a subject binds it to the client the token was issued to" do
+      first = initialized(MathMCP, frame("first", %{sub: nil, client_id: "app-1"}))
+      again = initialized(MathMCP, frame("second", %{sub: nil, client_id: "app-1"}))
+      other = initialized(MathMCP, frame("third", %{sub: nil, client_id: "app-2"}))
+
+      {false, text, _first} = repl(MathMCP, first, "x = 9")
+      [handle] = handle(text)
+
+      assert {true, "No agent with this handle" <> _, _other} =
+               repl(MathMCP, other, "return x", %{"agent" => handle})
+
+      assert {false, text, _again} = repl(MathMCP, again, "return x", %{"agent" => handle})
+      assert text =~ "9"
+    end
+
+    test "an agent whose variables do not persist gets none" do
+      frame = initialized(ConfiguredMCP, frame())
+
+      assert {false, text, _frame} = repl(ConfiguredMCP, frame, "return 1")
+      refute text =~ "Agent handle"
+    end
+
+    test "under the stateless protocol an agent that keeps nothing stops with its call" do
+      assert {false, text, _frame} = repl(ConfiguredMCP, stateless_frame(), "return 1")
+      refute text =~ "Agent handle"
+      assert %{active: 0} = DynamicSupervisor.count_children(Legion.AgentSupervisor)
+    end
+
+    test "a named agent gets none, and session/1 wins over one passed" do
+      alice = initialized(UserMCP, frame("host", %{sub: "alice"}))
+
+      assert {false, text, alice} = repl(UserMCP, alice, "x = 1")
+      refute text =~ "Agent handle"
+      assert {false, text, _alice} = repl(UserMCP, alice, "return x", %{"agent" => "unknown"})
+      assert text =~ "1"
+    end
+
+    test "under the stateless protocol the agent outlives the request that started it" do
+      ref = attach([[:legion, :mcp, :call, :start]])
+      test = self()
+
+      {request, monitor} =
+        spawn_monitor(fn ->
+          {false, text, _frame} = repl(MathMCP, stateless_frame(), "x = 41")
+          send(test, {:handle, handle(text)})
+        end)
+
+      assert_receive {:handle, [handle]}, 1_000
+      assert_receive {:DOWN, ^monitor, :process, ^request, :normal}
+
+      assert {false, text, _frame} =
+               repl(MathMCP, stateless_frame(), "return x + 1", %{"agent" => handle})
+
+      assert text =~ "42"
+      assert_received {^ref, [:legion, :mcp, :call, :start], %{session_id: nil}}
+    end
+
+    test "under the stateless protocol a request killed before its reply takes its agent along" do
+      for server <- [AnonymousSlowMCP, ForgetfulSlowMCP] do
+        request = spawn(fn -> repl(server, stateless_frame(), "SlowTool.wait(500) x = 1") end)
+        agent = only_agent()
+        wait_until_evaluating(agent)
+        monitor = Process.monitor(agent)
+
+        Process.exit(request, :kill)
+
+        assert_receive {:DOWN, ^monitor, :process, ^agent, _reason}
+      end
+    end
+
+    test "a client at the plug's agent cap gets a tool error, and its agent still serves" do
+      admission = %{
+        client: "ann",
+        limits: [max_anonymous_agents: 10_000, max_anonymous_agents_per_client: 1]
+      }
+
+      {false, text, _frame} = repl(MathMCP, stateless_frame(admission), "x = 3")
+      [handle] = handle(text)
+
+      assert {true, "You run too many agents here" <> _, _frame} =
+               repl(MathMCP, stateless_frame(admission), "return 1")
+
+      assert {false, _text, _frame} =
+               repl(MathMCP, stateless_frame(%{admission | client: "bob"}), "return 1")
+
+      assert {false, text, _frame} =
+               repl(MathMCP, stateless_frame(admission), "return x", %{"agent" => handle})
+
+      assert text =~ "3"
     end
   end
 

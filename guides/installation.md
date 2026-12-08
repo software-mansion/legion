@@ -12,7 +12,7 @@ def deps do
 end
 ```
 
-   To serve agents over MCP, add `{:anubis_mcp, "~> 2.0"}` too; see the
+   To serve agents over MCP, add `{:anubis_mcp, "~> 2.2"}` too; see the
    [MCP guide](mcp.md).
 
 2. Legion instances are isolated supervision trees and should be included in

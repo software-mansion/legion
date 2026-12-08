@@ -30,17 +30,24 @@ if Code.ensure_loaded?(Anubis.Server) and Code.ensure_loaded?(Plug) do
     `Host` is not trusted for this: under DNS rebinding it is the attacker's
     name too. `allowed_origins: :any` turns the check off.
 
-    It caps the sessions and event streams a server holds. Anubis starts a
-    session for every `initialize` it receives and keeps a GET event stream
-    open for as long as the client stays, limiting neither, so whoever
-    reaches the endpoint could otherwise open them until the node runs out
-    of memory. A new one over a cap is refused: with 503 when the server is
-    full, with 429 when the client is.
+    It caps what a server holds for its clients: sessions, event streams and
+    anonymous agents. Anubis starts a session for every `initialize` it
+    receives and keeps an event stream open for as long as the client stays,
+    limiting neither, and every `repl` call without an `agent` handle starts
+    an agent (see "Agents and handles" in `Legion.MCP.Server`). Whoever
+    reaches the endpoint could otherwise hold them until the node runs out of
+    memory. A new one over a cap is refused: a session or stream with 503
+    when the server is full and 429 when the client is, an agent with a tool
+    error the model reads.
 
       - `:max_sessions` - live sessions of the server, 10,000 by default
       - `:max_streams` - open event streams of the server, 10,000 by default
-      - `:max_sessions_per_client`, `:max_streams_per_client` - the same for
-        one client, unlimited by default
+      - `:max_anonymous_agents` - running anonymous agents of the server,
+        10,000 by default. An agent `session/1` names with `:agent_id` is not
+        counted; cap those with rate limit rules
+      - `:max_sessions_per_client`, `:max_streams_per_client`,
+        `:max_anonymous_agents_per_client` - the same for one client,
+        unlimited by default
       - `:client_key` - a function from the `Plug.Conn` to who the client is,
         `conn.remote_ip` by default. Behind a proxy that is the proxy's
         address for everyone, so give a function that reads the client's own
@@ -54,28 +61,43 @@ if Code.ensure_loaded?(Anubis.Server) and Code.ensure_loaded?(Plug) do
           max_sessions_per_client: 20,
           max_streams_per_client: 20
 
-    A session counts from its `initialize` until Anubis ends it, on `DELETE`
-    or after `:session_idle_timeout` without a request. Its id is issued
-    here, from `:crypto.strong_rand_bytes/1`, and one a client sends with
-    `initialize` is ignored. A stream counts until it closes, and it is
-    closed when its session ends or a newer stream takes the session: Anubis
-    stops writing to it then, but would leave it open. A GET stream needs
-    the `mcp-session-id` of a live session; without one it is answered with
-    400, and with an unknown one with 404.
+    Sessions exist only for clients of the MCP versions before 2026-07-28,
+    which open one with `initialize`. A session counts from its `initialize`
+    until Anubis ends it, on `DELETE` or after `:session_idle_timeout`
+    without a request. Its id is issued here, from
+    `:crypto.strong_rand_bytes/1`, and one a client sends with `initialize`
+    is ignored. Such a client's event stream is a GET that names its
+    session: it counts until it closes, and it is closed when its session
+    ends or a newer stream takes the session, since Anubis stops writing to
+    it then but would leave it open. A GET stream needs the `mcp-session-id`
+    of a live session; without one it is answered with 400, and with an
+    unknown one with 404.
+
+    A client of 2026-07-28 or later sends its protocol version on every
+    request and has no session. Its event stream is a `subscriptions/listen`
+    request, counted until it closes. A stream the client drops is found
+    closed at Anubis's next keepalive write, so it counts for up to the
+    transport's `:keepalive_interval` (five seconds by default) more. An
+    anonymous agent counts until it stops, after its `:idle_timeout` (thirty
+    minutes by default).
     """
 
     @behaviour Plug
 
     require Logger
 
+    alias Anubis.Server.McpParam
     alias Anubis.Server.Transport.StreamableHTTP.Plug, as: AnubisPlug
+    alias Anubis.Server.Transport.StreamableHTTP.StatelessBinding
     alias Legion.MCP.Admission
 
     @limits [
       max_sessions: 10_000,
       max_streams: 10_000,
+      max_anonymous_agents: 10_000,
       max_sessions_per_client: :infinity,
-      max_streams_per_client: :infinity
+      max_streams_per_client: :infinity,
+      max_anonymous_agents_per_client: :infinity
     ]
 
     # Anubis's default, which `:session_header` overrides.
@@ -123,27 +145,64 @@ if Code.ensure_loaded?(Anubis.Server) and Code.ensure_loaded?(Plug) do
       end
     end
 
+    # The client and caps reach `Legion.MCP.Server`, which starts the agents,
+    # through the frame's assigns: Anubis copies the conn's into it.
     defp admit(conn, gate, opts) do
       server = Keyword.fetch!(opts, :server)
+      client = client(conn, gate)
+      limits = limits(gate)
+      conn = Plug.Conn.assign(conn, :legion_mcp_admission, %{client: client, limits: limits})
+
+      case StatelessBinding.classify(conn, server.supported_protocol_versions()) do
+        :legacy -> admit_legacy(conn, server, client, limits, opts)
+        {:stateless, _version} -> admit_stateless(conn, server, client, limits, opts)
+        _refused_by_anubis -> serve(conn, opts)
+      end
+    end
+
+    defp admit_legacy(conn, server, client, limits, opts) do
       header = Keyword.get(opts, :session_header, @session_header)
       session_id = conn |> Plug.Conn.get_req_header(header) |> List.first()
 
       cond do
         conn.method == "POST" and not Admission.live_session?(server, session_id) ->
-          start_session(conn, server, header, gate, opts)
+          start_session(conn, server, header, client, limits, opts)
 
         conn.method == "GET" and event_stream?(conn) ->
-          open_stream(conn, server, session_id, gate, opts)
+          open_stream(conn, server, session_id, client, limits, opts)
 
         true ->
           serve(conn, opts)
       end
     end
 
+    # Anubis refuses a request whose `mcp-method` header disagrees with its
+    # body, so the header tells a stream from a call before the body is read.
+    # It reads the first one, trimmed and maybe base64-encoded, and so does
+    # this.
+    defp admit_stateless(conn, server, client, limits, opts) do
+      method =
+        case Plug.Conn.get_req_header(conn, "mcp-method") do
+          [value | _] -> McpParam.decode_header_value(value)
+          [] -> :error
+        end
+
+      if method == {:ok, "subscriptions/listen"} do
+        stream = fn -> serve(conn, opts) end
+
+        case Admission.with_listen_stream(server, client, limits, stream) do
+          {:ok, conn} -> conn
+          {:error, scope} -> too_many(conn, "event streams", scope)
+        end
+      else
+        serve(conn, opts)
+      end
+    end
+
     # A POST outside a live session may be an `initialize`, so it runs under
     # an id issued for the session it would start; anything else is answered
     # 404 by Anubis, as it would have been under the client's id.
-    defp start_session(conn, server, header, gate, opts) do
+    defp start_session(conn, server, header, client, limits, opts) do
       start = fn session_id ->
         conn
         |> Plug.Conn.put_req_header(header, session_id)
@@ -151,7 +210,7 @@ if Code.ensure_loaded?(Anubis.Server) and Code.ensure_loaded?(Plug) do
         |> serve(opts)
       end
 
-      case Admission.with_session(server, client(conn, gate), limits(gate), start) do
+      case Admission.with_session(server, client, limits, start) do
         {:ok, conn} -> conn
         {:error, scope} -> too_many(conn, "sessions", scope)
       end
@@ -164,13 +223,13 @@ if Code.ensure_loaded?(Anubis.Server) and Code.ensure_loaded?(Plug) do
         else: conn
     end
 
-    defp open_stream(conn, _server, nil, _gate, _opts),
+    defp open_stream(conn, _server, nil, _client, _limits, _opts),
       do: send_text(conn, 400, "Session ID required")
 
-    defp open_stream(conn, server, session_id, gate, opts) do
+    defp open_stream(conn, server, session_id, client, limits, opts) do
       stream = fn -> serve(conn, opts) end
 
-      case Admission.with_stream(server, session_id, client(conn, gate), limits(gate), stream) do
+      case Admission.with_stream(server, session_id, client, limits, stream) do
         {:ok, conn} -> conn
         {:error, :unknown_session} -> send_text(conn, 404, "Session not found")
         {:error, scope} -> too_many(conn, "event streams", scope)

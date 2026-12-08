@@ -10,6 +10,20 @@ defmodule Legion.MCP.HTTPTest do
     use Legion.MCP.Server, agent: MathAgent, name: "math-http", version: "1.0.0"
   end
 
+  # Its streams find a client gone at the next keepalive write.
+  defmodule KeepaliveMCP do
+    use Legion.MCP.Server, agent: MathAgent, name: "math-keepalive", version: "1.0.0"
+  end
+
+  # Serves only versions before 2026-07-28, so a client falls back to `initialize`.
+  defmodule LegacyMCP do
+    use Legion.MCP.Server,
+      agent: MathAgent,
+      name: "math-legacy",
+      version: "1.0.0",
+      protocol_versions: ["2025-11-25", "2025-06-18"]
+  end
+
   defmodule VaultAgent do
     @moduledoc "Agent whose tool reports what its process was seeded with."
     use Legion.Agent
@@ -54,6 +68,7 @@ defmodule Legion.MCP.HTTPTest do
   end
 
   # Anubis keeps a per-client-name cache, so each client needs its own name.
+  # It speaks the newest protocol the server serves.
   defp connect(url, name) do
     start_supervised!(
       {Client,
@@ -67,10 +82,10 @@ defmodule Legion.MCP.HTTPTest do
     name
   end
 
-  defp repl(client, code) do
-    {:ok, response} = Client.call_tool(client, "repl", %{"code" => code})
-    %{"content" => [%{"text" => text}], "isError" => error?} = response.result
-    {error?, text}
+  defp repl(client, code, arguments \\ %{}) do
+    {:ok, response} = Client.call_tool(client, "repl", Map.put(arguments, "code", code))
+    %{"content" => content, "isError" => error?} = response.result
+    {error?, Enum.map_join(content, "\n", & &1["text"])}
   end
 
   test "initialize returns the server info and the agent's instructions", %{url: url} do
@@ -182,6 +197,53 @@ defmodule Legion.MCP.HTTPTest do
       {String.to_integer(status), socket}
     end
 
+    defp connect_as(url, name, client) do
+      start_supervised!(
+        {Client,
+         name: name,
+         transport:
+           {:streamable_http, base_url: url, mcp_path: "/", headers: %{"x-client" => client}},
+         client_info: %{"name" => Atom.to_string(name), "version" => "1"},
+         capabilities: %{}},
+        id: name
+      )
+
+      :ok = Client.await_ready(name, timeout: 5_000)
+      name
+    end
+
+    # A stateless client's event stream: a `subscriptions/listen` POST whose
+    # response stays open.
+    defp listen(port, client, method \\ "subscriptions/listen") do
+      body =
+        JSON.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => 1,
+          "method" => "subscriptions/listen",
+          "params" => %{
+            "_meta" => %{
+              "io.modelcontextprotocol/protocolVersion" => "2026-07-28",
+              "io.modelcontextprotocol/clientCapabilities" => %{}
+            },
+            "notifications" => %{"toolsListChanged" => true}
+          }
+        })
+
+      {:ok, socket} = :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false])
+
+      :ok =
+        :gen_tcp.send(
+          socket,
+          "POST / HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n" <>
+            "accept: application/json, text/event-stream\r\nconnection: close\r\n" <>
+            "mcp-protocol-version: 2026-07-28\r\nmcp-method: #{method}\r\n" <>
+            "x-client: #{client}\r\ncontent-length: #{byte_size(body)}\r\n\r\n" <> body
+        )
+
+      {:ok, "HTTP/1.1 " <> <<status::binary-size(3)>> <> _rest} = :gen_tcp.recv(socket, 0, 5_000)
+      {String.to_integer(status), socket}
+    end
+
     defp closed?(socket, timeout \\ 2_000) do
       case :gen_tcp.recv(socket, 0, timeout) do
         {:ok, _data} -> closed?(socket, timeout)
@@ -255,6 +317,48 @@ defmodule Legion.MCP.HTTPTest do
       assert {200, _socket} = open_stream(port, second_session, "bob")
     end
 
+    test "a client over its agent cap is told to reuse one, and another client is not" do
+      port = start_capped_plug(:agent_cap_bandit, max_anonymous_agents_per_client: 1)
+      url = "http://127.0.0.1:#{port}"
+
+      ann = connect_as(url, :capped_ann, "ann")
+      {false, first} = repl(ann, "x = 1")
+      assert {true, text} = repl(ann, "return 2")
+      assert text =~ "You run too many agents here"
+      assert {false, _text} = repl(ann, "return x", %{"agent" => handle(first)})
+
+      bob = connect_as(url, :capped_bob, "bob")
+      assert {false, _text} = repl(bob, "return 1")
+    end
+
+    test "a stateless client over its stream cap gets 429 until it drops a stream" do
+      start_supervised!({KeepaliveMCP, transport: {:streamable_http, keepalive_interval: 50}})
+
+      bandit =
+        start_supervised!(
+          {Bandit,
+           plug:
+             {Legion.MCP.Plug,
+              server: KeepaliveMCP, client_key: &__MODULE__.client/1, max_streams_per_client: 1},
+           ip: :loopback,
+           port: 0},
+          id: :listen_cap_bandit
+        )
+
+      {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
+
+      {200, first} = listen(port, "ann")
+      assert {:ok, _keepalive} = :gen_tcp.recv(first, 0, 1_000)
+      assert {429, _socket} = listen(port, "ann")
+      encoded = "=?base64?#{Base.encode64("subscriptions/listen")}?="
+      assert {429, _socket} = listen(port, "ann", encoded)
+      assert {200, _socket} = listen(port, "bob")
+
+      :gen_tcp.close(first)
+      Process.sleep(200)
+      assert {200, _socket} = listen(port, "ann")
+    end
+
     test "limits and :client_key are checked when the plug is built" do
       assert_raise ArgumentError, ~r/:max_sessions must be/, fn ->
         MCPPlug.init(server: HTTPMCP, max_sessions: 0)
@@ -273,14 +377,57 @@ defmodule Legion.MCP.HTTPTest do
     assert response.result["tools"] |> Enum.map(& &1["name"]) |> Enum.sort() == ["help", "repl"]
   end
 
-  test "keeps variables between calls in one session", %{url: url} do
-    client = connect(url, :bindings_client)
+  defp handle(text) do
+    [_text, handle] = Regex.run(~r/Agent handle: ([A-Za-z0-9_-]+)\./, text)
+    handle
+  end
 
-    {false, _} = repl(client, "x = MathTool.random_add(1, 0)")
-    {false, text} = repl(client, "return x + 1")
+  describe "agents across calls" do
+    test "a client of the stateless protocol keeps variables by passing the agent handle",
+         %{url: url} do
+      client = connect(url, :stateless_client)
 
-    assert text =~ "984"
-    assert text =~ "Available variables: `x`"
+      {false, first} = repl(client, "x = MathTool.random_add(1, 0)")
+      handle = handle(first)
+
+      {false, text} = repl(client, "return x + 1", %{"agent" => handle})
+      assert text =~ "984"
+      assert text =~ "Available variables: `x`"
+      refute text =~ "Agent handle"
+
+      # No session ties calls together: without the handle a call gets a new agent.
+      {false, text} = repl(client, "return x")
+      assert text =~ "nil"
+      assert handle(text) != handle
+    end
+
+    test "a session of an older protocol keeps variables without a handle" do
+      start_supervised!({LegacyMCP, transport: :streamable_http})
+
+      bandit =
+        start_supervised!(
+          {Bandit, plug: {Legion.MCP.Plug, server: LegacyMCP}, ip: :loopback, port: 0},
+          id: :legacy_bandit
+        )
+
+      {:ok, {_ip, port}} = ThousandIsland.listener_info(bandit)
+      client = connect("http://127.0.0.1:#{port}", :legacy_client)
+      assert Client.get_era(client) == :legacy
+
+      {false, first} = repl(client, "x = MathTool.random_add(1, 0)")
+      {false, text} = repl(client, "return x + 1")
+
+      assert text =~ "984"
+      assert text =~ "Available variables: `x`"
+      assert {false, _text} = repl(client, "return x", %{"agent" => handle(first)})
+    end
+
+    test "an unknown handle is a tool error", %{url: url} do
+      client = connect(url, :unknown_handle_client)
+
+      assert {true, text} = repl(client, "return 1", %{"agent" => "made-up"})
+      assert text =~ "No agent with this handle"
+    end
   end
 
   test "a sandbox error comes back as a tool error", %{url: url} do

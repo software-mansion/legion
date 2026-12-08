@@ -50,10 +50,10 @@ defmodule Legion.MCP.PostgresDbTest do
       "params" => %{"name" => "repl", "arguments" => %{"code" => code}}
     }
 
-    {:reply, %{"content" => [%{"text" => text}], "isError" => error?}, %Frame{}} =
+    {:reply, %{"content" => content, "isError" => error?}, %Frame{}} =
       Handlers.handle(request, UserMCP, frame)
 
-    {error?, text}
+    {error?, Enum.map_join(content, "\n", & &1["text"])}
   end
 
   test "a user's calls land in the store and count towards their max_evals" do

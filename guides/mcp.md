@@ -15,7 +15,7 @@ does not exist. Add it next to Legion:
 ```elixir
 # mix.exs
 {:legion, "~> 0.7"},
-{:anubis_mcp, "~> 2.0"}
+{:anubis_mcp, "~> 2.2"}
 ```
 
 Serving over HTTP through `Legion.MCP.Plug` also needs `:plug`, which every
@@ -111,7 +111,10 @@ return green
 ```
 
 `repl` returns the matching names, such as `["Green Hoodie"]`, and the model
-answers you. Globals set by the code persist across `repl` calls.
+answers you. Globals set by the code persist across `repl` calls to one
+agent. The first call's result ends with the agent's handle, which the model
+passes back as `agent` on later calls; a client of MCP 2026-07-28 or later
+has no session to find the agent by otherwise.
 
 On the first request the server also logs a warning: anyone who can reach
 the endpoint can run code in your sandbox. Signing users in closes that.
@@ -119,9 +122,10 @@ Web pages are kept out already: `Legion.MCP.Plug` refuses a browser
 request from any origin but `localhost`, so a site you have open cannot
 reach your local server. Hosts that send no `Origin`, as CLI and desktop
 ones do, are served; list a web client's origin in `allowed_origins:`.
-The plug also caps the sessions and event streams the server holds, 10,000
-of each; pass `max_sessions_per_client:` and `max_streams_per_client:`, with
-a `client_key:` that sees past your proxy, to cap each client too.
+The plug also caps the sessions, event streams and anonymous agents the
+server holds, 10,000 of each; pass `max_sessions_per_client:`,
+`max_streams_per_client:` and `max_anonymous_agents_per_client:`, with a
+`client_key:` that sees past your proxy, to cap each client too.
 
 ## Next steps
 
@@ -129,7 +133,7 @@ a `client_key:` that sees past your proxy, to cap each client too.
   `Anubis.Server.Transport.WellKnown` at the site root
   ([Anubis's sign-in guide](https://hexdocs.pm/anubis_mcp/authorization.html)).
   `session/1` then gives each user
-  [their own agent and vault](https://hexdocs.pm/legion/Legion.MCP.Server.html#module-sessions-are-agents).
+  [their own agent and vault](https://hexdocs.pm/legion/Legion.MCP.Server.html#module-agents-and-handles).
   Keep it one agent per user: whoever reaches an agent shares its history
   and variables.
 - **Rate limits** - return `rate_limit:` rules from `session/1`. Every `repl`

@@ -10,25 +10,29 @@ if Code.ensure_loaded?(Anubis.Server) do
     """
 
     alias Anubis.Server.Frame
-    alias Anubis.Server.Response
     alias Legion.Agent
     alias Legion.MCP.Server
 
     defmacro __using__(opts) do
       agent = Keyword.fetch!(opts, :agent)
+      server = Keyword.fetch!(opts, :server)
 
       quote do
         use Anubis.Server.Component, type: :tool
 
         schema do
           field :code, :string, required: true, description: "Code to execute in the sandbox"
+
+          field :agent, :string,
+            description: "Agent handle from an earlier result, to keep using its variables"
         end
 
         @impl true
         def description, do: unquote(__MODULE__).description(unquote(agent))
 
         @impl true
-        def execute(params, frame), do: unquote(__MODULE__).execute(params, frame)
+        def execute(params, frame),
+          do: unquote(__MODULE__).execute(unquote(server), params, frame)
       end
     end
 
@@ -43,7 +47,9 @@ if Code.ensure_loaded?(Anubis.Server) do
       variables =
         if config.binding_scope == :iteration,
           do: "Variables do not persist between calls.",
-          else: "Variables persist across calls."
+          else:
+            "Variables persist across calls to one agent: when a result names an agent " <>
+              "handle, pass it as `agent` on later calls."
 
       """
       Run #{info.language} code in this server's sandbox and see its result. Call the tools the \
@@ -55,13 +61,9 @@ if Code.ensure_loaded?(Anubis.Server) do
     end
 
     @doc false
-    # The host's code, run as one step of the session's agent.
-    def execute(%{code: code}, %Frame{assigns: %{legion_mcp_server: _}} = frame),
-      do: Server.run(frame, code)
-
-    def execute(_params, %Frame{} = frame) do
-      message = "Session is not initialized: send notifications/initialized before calling tools."
-      {:reply, Response.error(Response.tool(), message), frame}
-    end
+    # The host's code, run as one step of the agent the call names or the
+    # session's.
+    def execute(server, %{code: code} = params, %Frame{} = frame),
+      do: Server.run(server, frame, code, Map.get(params, :agent))
   end
 end

@@ -37,7 +37,7 @@ if Code.ensure_loaded?(Anubis.Server) do
 
     Built on `:anubis_mcp`, which speaks the protocol,
     runs the transports and, when configured, checks OAuth 2.1 bearer tokens.
-    It is an optional dependency of Legion, so add `{:anubis_mcp, "~> 2.0"}`
+    It is an optional dependency of Legion, so add `{:anubis_mcp, "~> 2.2"}`
     to your deps; this module exists only with it. Requires `Legion` in the
     supervision tree.
 
@@ -122,11 +122,11 @@ if Code.ensure_loaded?(Anubis.Server) do
     with them. That alone is past Claude Code's cap before the first tool,
     so expect the warning; `server_instructions/0` is the way out.
 
-    ## Sessions are agents
+    ## Agents and handles
 
     Every `repl` call runs in a regular agent process, started with the
     options `Legion.start_link/2` takes. Whatever makes an agent persist, be
-    rate limited or hand context to its tools works the same for a session:
+    rate limited or hand context to its tools works the same over MCP:
 
       - With a store and a stable `:agent_id`, a session continues the stored
         conversation, variables and history included. Every `repl` call is
@@ -195,23 +195,38 @@ if Code.ensure_loaded?(Anubis.Server) do
     starts the agent again from it. Thirty minutes is also Anubis's default
     `:session_idle_timeout`; raise both if you raise one.
 
-    The default, `[]`, gives every MCP session an anonymous agent of its own,
-    started on its first call and stopped with the session. It is the stdio
-    default: one caller, who launched the process. Over HTTP, pair it with
-    `authorization:` or anyone who reaches the endpoint gets a sandbox. With
-    no store it leaves nothing behind. With one configured for the
-    application it is saved like any agent, under an id no caller learns.
-    Stores never delete, so each session leaves a row behind.
+    The default, `[]`, starts an anonymous agent on the first `repl` call that
+    names none. That call's result ends with the agent's handle, a random
+    token the model passes back as `agent` on later calls to keep the
+    variables. A handle is the only way back to the agent for a client of
+    MCP 2026-07-28 or later over HTTP: it has no session, and the agent
+    stops after its `:idle_timeout` without calls. A client of an earlier
+    version, and any client over stdio, keeps one session: its calls reach
+    the session's agent without a handle, and the agent stops with the
+    session. With `authorization:` a handle serves only the token subject it
+    was issued to, or for a token without one the client; without, whoever
+    holds it. It finds the agent on any node of a cluster. A handle whose
+    agent has stopped is a tool error that tells the model to start over.
+    An agent with `binding_scope: :iteration` has no variables to keep, so
+    it gets no handle, and with no session to serve it stops after its call.
+
+    It is the stdio default: one caller, who launched the process. Over
+    HTTP, pair it with `authorization:` or anyone who reaches the endpoint
+    gets a sandbox; `Legion.MCP.Plug` caps how many run. With no store it
+    leaves nothing behind. With one configured for the application it is
+    saved like any agent, under an id no caller learns. Stores never delete,
+    so each anonymous agent leaves a row behind.
 
     ## Who is calling
 
     `session/1` runs for every call, with that call's frame, because that is
-    where the request is: `init/2` runs when the client sends
-    `notifications/initialized` and sees no HTTP request at all. Over
+    where the request is: for a client of a version before 2026-07-28,
+    `init/2` runs when it sends `notifications/initialized` and sees no HTTP
+    request at all. Over
     StreamableHTTP `frame.context.remote_ip` and `headers` are filled in; over
     stdio they are `nil` and empty, and there is one caller anyway. Anubis's
-    `:session_store` restores sessions without running `init/2`; `repl` does
-    not work in one, so leave it unset.
+    `:session_store` restores a session without its agent: the next call
+    starts a new one, its variables empty, unless it passes a handle.
 
     Authentication is Anubis's: pass `authorization:` to `use` and the
     transport rejects requests without a valid bearer token before they reach
@@ -249,13 +264,16 @@ if Code.ensure_loaded?(Anubis.Server) do
     the MCP session id and the agent id; the agent's own events fire inside
     a `repl` span. See `Legion.Telemetry`. With `Legion.OpenTelemetry`
     attached, each call is a `tools/call <tool>` span keyed by the MCP session
-    id, so a vendor groups one host session's calls together.
+    id, so a vendor groups one host session's calls together. A client of
+    2026-07-28 or later over HTTP has no session: its calls carry a `nil`
+    session id and are keyed by the agent id instead.
     """
 
     require Logger
 
-    alias Anubis.Server.{Component, Frame, Response}
+    alias Anubis.Server.{Component, Frame, Response, Stateless}
     alias Legion.{Agent, AgentPrompt, AgentServer, Telemetry}
+    alias Legion.MCP.Admission
 
     # What Claude Code reads of the instructions (and of each tool description)
     # before cutting: its `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH` default.
@@ -271,21 +289,33 @@ if Code.ensure_loaded?(Anubis.Server) do
     # guard, store save.
     @request_slack :timer.seconds(30)
 
+    @unknown_handle "No agent with this handle is running here. An agent stops after a " <>
+                      "while without calls, and a handle works only for whoever got it. " <>
+                      "Call `repl` without `agent` to start a new one; its variables start empty."
+
     defmacro __using__(opts) do
       {agent, anubis_opts} = Keyword.pop!(opts, :agent)
       {budget, anubis_opts} = Keyword.pop(anubis_opts, :instructions_budget, @default_budget)
       anubis_opts = Keyword.update(anubis_opts, :capabilities, [:tools], &with_tools/1)
+      server = __CALLER__.module
 
+      # The tools are told their server here rather than through the frame:
+      # a client of 2026-07-28 over stdio never runs `init/2`.
       quote do
         use Anubis.Server, unquote(anubis_opts)
 
         defmodule Repl do
           @moduledoc false
-          use Legion.MCP.Repl, agent: unquote(agent)
+          use Legion.MCP.Repl, agent: unquote(agent), server: unquote(server)
+        end
+
+        defmodule Help do
+          @moduledoc false
+          use Legion.MCP.Help, server: unquote(server)
         end
 
         component __MODULE__.Repl, name: "repl"
-        component Legion.MCP.Help, name: "help"
+        component __MODULE__.Help, name: "help"
 
         @doc false
         def __legion_agent__, do: unquote(agent)
@@ -315,7 +345,7 @@ if Code.ensure_loaded?(Anubis.Server) do
         def session(_frame), do: []
 
         @impl Anubis.Server
-        def init(_client_info, frame), do: Legion.MCP.Server.init_session(frame, __MODULE__)
+        def init(_client_info, frame), do: {:ok, frame}
 
         @impl Anubis.Server
         def server_instructions, do: Legion.MCP.Server.instructions(__MODULE__)
@@ -339,13 +369,11 @@ if Code.ensure_loaded?(Anubis.Server) do
     end
 
     @doc false
-    def init_session(%Frame{} = frame, server),
-      do: {:ok, Frame.assign(frame, :legion_mcp_server, server)}
-
-    @doc false
     # The vault is never a start option: the agent would keep the first
-    # caller's for good.
-    def resolve_agent(%Frame{assigns: %{legion_mcp_server: server}} = frame, opts) do
+    # caller's for good. Returns the agent and what follows the call: `nil`,
+    # the handle minted for an agent this call started, or `:one_call` for one
+    # with nothing to keep.
+    def resolve_agent(server, %Frame{} = frame, opts, handle) do
       {vault, opts} = Keyword.pop(opts, :vault, [])
 
       cond do
@@ -354,21 +382,117 @@ if Code.ensure_loaded?(Anubis.Server) do
                {:error, message} <- agent(server.__legion_agent__(), opts) do
             {:error, message}
           else
-            {:ok, pid} -> {pid, agent_id, vault}
+            {:ok, pid} -> {pid, agent_id, vault, nil}
+          end
+
+        handle ->
+          case handle_agent(server, handle, owner(frame)) do
+            {pid, agent_id} -> {pid, agent_id, vault, nil}
+            nil -> {:error, @unknown_handle}
           end
 
         anonymous = anonymous_agent(frame) ->
           {pid, agent_id} = anonymous
-          {pid, agent_id, vault}
+          {pid, agent_id, vault, nil}
 
         true ->
-          with {:ok, pid} <- agent(server.__legion_agent__(), opts) do
-            agent_id = Legion.get_agent_id(pid)
-            watch_session(session_key(frame), pid, agent_id)
-            {pid, agent_id, vault}
-          end
+          start_anonymous_agent(server, frame, opts, vault)
       end
     end
+
+    # An agent whose variables persist gets a handle. One that keeps nothing
+    # between calls and has no session to serve is stopped after its call.
+    defp start_anonymous_agent(server, frame, opts, vault) do
+      agent_module = server.__legion_agent__()
+
+      with {:ok, pid} <- admit(server, frame, fn -> agent(agent_module, opts) end) do
+        agent_id = Legion.get_agent_id(pid)
+
+        handle =
+          if Agent.resolve_config(agent_module, opts).binding_scope != :iteration,
+            do: Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
+
+        name = handle && handle_name(server, handle, owner(frame))
+
+        if per_request_session?(frame) do
+          watcher = watch(pid, agent_id, nil, name, self())
+          {pid, agent_id, vault, after_request(handle, watcher)}
+        else
+          {session_pid, _session_id} = session = session_key(frame)
+          watch(pid, agent_id, session, name, session_pid)
+          {pid, agent_id, vault, handle && {handle, nil}}
+        end
+      end
+    end
+
+    defp after_request(nil, _watcher), do: :one_call
+    defp after_request(handle, watcher), do: {handle, watcher}
+
+    # Under the caps `Legion.MCP.Plug` assigns, if it served the call.
+    defp admit(server, frame, start) do
+      case frame.assigns[:legion_mcp_admission] do
+        %{client: client, limits: limits} ->
+          case Admission.with_agent(server, client, limits, start) do
+            {:ok, started} -> started
+            {:error, scope} -> {:error, too_many_agents(scope)}
+          end
+
+        nil ->
+          start.()
+      end
+    end
+
+    defp too_many_agents(:server),
+      do:
+        "This server runs too many agents; try again later, or pass the `agent` handle of " <>
+          "an earlier result if you have one."
+
+    defp too_many_agents(:client),
+      do:
+        "You run too many agents here; pass the `agent` handle of an earlier result if you " <>
+          "have one, or try again later."
+
+    @doc false
+    # The running anonymous agent `handle` names, if `owner` may use it. Its
+    # watcher holds the handle as a global name, so a stateless request, which
+    # nothing ties to a node, finds the agent wherever it runs.
+    def handle_agent(server, handle, owner) do
+      case :global.whereis_name(handle_name(server, handle, owner)) do
+        :undefined -> nil
+        watcher -> ask(watcher)
+      end
+    end
+
+    defp ask(watcher) do
+      ref = Process.monitor(watcher)
+      send(watcher, {:agent, self(), ref})
+
+      receive do
+        {^ref, agent} ->
+          Process.demonitor(ref, [:flush])
+          agent
+
+        {:DOWN, ^ref, :process, _pid, _reason} ->
+          nil
+      end
+    end
+
+    defp handle_name(server, handle, owner), do: {__MODULE__, server, owner, handle}
+
+    # Who a handle belongs to: the bearer token's subject, or the client a
+    # token without one was issued to. A handle travels through the host's
+    # transcript, so with authorization on it is no use to anyone who reads
+    # it there.
+    defp owner(%Frame{context: %{auth: auth}}) when is_map(auth),
+      do: auth[:sub] || auth["sub"] || auth[:client_id] || auth["client_id"]
+
+    defp owner(%Frame{}), do: nil
+
+    # Under the stateless protocol Anubis's HTTP transport serves each request
+    # in a session of its own, ended once it answers, so nothing outlives a
+    # call but the agent and its handle. Stdio keeps one session in every era.
+    defp per_request_session?(%Frame{context: context}),
+      do: Stateless.era(context.protocol_module) == :stateless and context.remote_ip != nil
 
     @doc false
     def stop_anonymous_agent(%Frame{} = frame) do
@@ -392,30 +516,56 @@ if Code.ensure_loaded?(Anubis.Server) do
     # returned, while the agent finishes the eval. So the session process,
     # not the frame, owns the anonymous agent: a watcher registers it under
     # the session and stops it when the session process ends.
-    defp session_key(%Frame{context: context}),
-      do: {List.first(Process.get(:"$callers", []), self()), context.session_id}
+    defp session_key(%Frame{context: context} = frame),
+      do: {session_pid(frame), context.session_id}
 
-    defp watch_session({session, _session_id} = key, pid, agent_id) do
+    defp session_pid(%Frame{}), do: List.first(Process.get(:"$callers", []), self())
+
+    # The watcher holds the agent's session entry and handle name, which go
+    # with it, tells who asks by the handle which agent it names, and stops
+    # the agent when `holder` exits: the session process, or with no session
+    # the request, until it releases the agent with a reply naming its handle.
+    # Anubis kills the request once a keepalive write finds its client gone;
+    # a disconnect it notices only at the reply leaves the agent to its idle
+    # timeout.
+    defp watch(agent, agent_id, session, handle_name, holder) do
       caller = self()
       ref = make_ref()
 
-      spawn(fn ->
-        {:ok, _watcher} = Registry.register(Legion.MCP.Sessions, key, {pid, agent_id})
-        session_ref = Process.monitor(session)
-        agent_ref = Process.monitor(pid)
-        send(caller, ref)
+      watcher =
+        spawn(fn ->
+          agent_ref = Process.monitor(agent)
+          holder_ref = Process.monitor(holder)
 
-        receive do
-          {:DOWN, ^session_ref, :process, _pid, _reason} ->
-            DynamicSupervisor.terminate_child(Legion.AgentSupervisor, pid)
+          if session,
+            do:
+              {:ok, _watcher} = Registry.register(Legion.MCP.Sessions, session, {agent, agent_id})
 
-          {:DOWN, ^agent_ref, :process, _pid, _reason} ->
-            :ok
-        end
-      end)
+          if handle_name, do: :yes = :global.register_name(handle_name, self())
+          send(caller, ref)
+          watching(agent, agent_id, agent_ref, holder_ref)
+        end)
 
       receive do
-        ^ref -> :ok
+        ^ref -> watcher
+      end
+    end
+
+    defp watching(agent, agent_id, agent_ref, holder_ref) do
+      receive do
+        {:agent, from, ref} ->
+          send(from, {ref, {agent, agent_id}})
+          watching(agent, agent_id, agent_ref, holder_ref)
+
+        :release ->
+          Process.demonitor(holder_ref, [:flush])
+          watching(agent, agent_id, agent_ref, nil)
+
+        {:DOWN, ^agent_ref, :process, _pid, _reason} ->
+          :ok
+
+        {:DOWN, ^holder_ref, :process, _pid, _reason} ->
+          DynamicSupervisor.terminate_child(Legion.AgentSupervisor, agent)
       end
     end
 
@@ -424,11 +574,11 @@ if Code.ensure_loaded?(Anubis.Server) do
     # `repl` runs the host's code through it, `help` its own `Help.help/1`
     # call. The agent owns the variables, saves the step and enforces the
     # rate limit.
-    def run(%Frame{assigns: %{legion_mcp_server: server}} = frame, code) do
+    def run(server, %Frame{} = frame, code, handle) do
       opts = server.session(frame)
 
       case session_sandbox(server.__legion_agent__(), opts) do
-        :ok -> run(frame, code, opts)
+        :ok -> run(server, frame, code, handle, opts)
         {:error, message} -> {:reply, Response.error(Response.tool(), message), frame}
       end
     end
@@ -437,18 +587,37 @@ if Code.ensure_loaded?(Anubis.Server) do
       if Keyword.has_key?(opts, :sandbox), do: check_sandbox(agent_module, opts), else: :ok
     end
 
-    defp run(frame, code, opts) do
-      case resolve_agent(frame, opts) do
-        {:error, message} -> {:reply, Response.error(Response.tool(), message), frame}
-        {agent, agent_id, vault} -> eval(frame, code, agent, agent_id, vault)
+    defp run(server, frame, code, handle, opts) do
+      case resolve_agent(server, frame, opts, handle) do
+        {:error, message} ->
+          {:reply, Response.error(Response.tool(), message), frame}
+
+        {agent, agent_id, vault, after_call} ->
+          server |> eval(frame, code, agent, agent_id, vault) |> finish(agent, after_call)
       end
     end
 
-    defp eval(%Frame{assigns: %{legion_mcp_server: server}} = frame, code, agent, agent_id, vault) do
+    defp finish(reply, _agent, nil), do: reply
+
+    defp finish(reply, agent, :one_call) do
+      DynamicSupervisor.terminate_child(Legion.AgentSupervisor, agent)
+      reply
+    end
+
+    defp finish({:reply, response, frame}, _agent, {handle, watcher}) do
+      if watcher, do: send(watcher, :release)
+
+      note =
+        "Agent handle: #{handle}. Pass it as `agent` on later `repl` calls to keep these variables."
+
+      {:reply, Response.text(response, note), frame}
+    end
+
+    defp eval(server, %Frame{} = frame, code, agent, agent_id, vault) do
       metadata = %{
         agent: server.__legion_agent__(),
         agent_id: agent_id,
-        session_id: frame.context.session_id,
+        session_id: telemetry_session_id(frame),
         mcp_tool: "repl",
         code: code
       }
@@ -489,7 +658,7 @@ if Code.ensure_loaded?(Anubis.Server) do
       :exit, {:timeout, _call} ->
         {:error,
          "The call timed out after #{timeout} ms. It may still finish and its step be " <>
-           "saved, so check the variables before running it again."}
+           "saved, so check what it did before running it again."}
     end
 
     @doc false
@@ -614,7 +783,13 @@ if Code.ensure_loaded?(Anubis.Server) do
     end
 
     @doc false
-    def session_agent_id(%Frame{assigns: %{legion_mcp_server: server}} = frame) do
+    # A session that lives for one request groups nothing; tracing falls back
+    # to the agent id.
+    def telemetry_session_id(%Frame{context: context} = frame),
+      do: if(per_request_session?(frame), do: nil, else: context.session_id)
+
+    @doc false
+    def session_agent_id(server, %Frame{} = frame) do
       server.session(frame)[:agent_id] ||
         with({_pid, agent_id} <- anonymous_agent(frame), do: agent_id)
     end

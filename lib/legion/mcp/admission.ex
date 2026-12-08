@@ -1,10 +1,13 @@
 defmodule Legion.MCP.Admission do
   @moduledoc false
 
-  # Counts the live MCP sessions and event streams of each server, overall and
-  # per client, so `Legion.MCP.Plug` can refuse new ones over its caps. Anubis
-  # starts a session for every `initialize` and holds a GET stream open for as
-  # long as the client stays, with no limit on either.
+  # Counts the live MCP sessions, event streams and anonymous agents of each
+  # server, overall and per client, so `Legion.MCP.Plug` and
+  # `Legion.MCP.Server` can refuse new ones over the plug's caps. Anubis starts
+  # a session for every `initialize` and holds an event stream open for as
+  # long as the client stays, with no limit on either; under the stateless
+  # protocol (2026-07-28 on) each `repl` call without an agent handle starts
+  # an agent instead.
   #
   # A session counts from the request that may start it until its process
   # exits. That request runs under an id issued here, and Anubis's
@@ -24,7 +27,8 @@ defmodule Legion.MCP.Admission do
 
   @limit_keys %{
     sessions: {:max_sessions, :max_sessions_per_client},
-    streams: {:max_streams, :max_streams_per_client}
+    streams: {:max_streams, :max_streams_per_client},
+    agents: {:max_anonymous_agents, :max_anonymous_agents_per_client}
   }
 
   def start_link(_opts), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
@@ -81,6 +85,43 @@ defmodule Legion.MCP.Admission do
   end
 
   @doc false
+  # Runs `fun`, the request serving a stateless `subscriptions/listen` stream,
+  # unless `server` or `client` is at its stream cap. Such a stream belongs to
+  # no session. Returns `{:ok, result}` or `{:error, :server | :client}`.
+  def with_listen_stream(server, client, limits, fun) do
+    key = {:listen, make_ref()}
+
+    case GenServer.call(__MODULE__, {:open_listen_stream, key, server, client, limits, self()}) do
+      :ok ->
+        try do
+          {:ok, fun.()}
+        after
+          GenServer.call(__MODULE__, {:close_stream, key, self()})
+        end
+
+      {:error, _scope} = refused ->
+        refused
+    end
+  end
+
+  @doc false
+  # Runs `fun`, which starts an anonymous agent and returns `{:ok, pid}` or
+  # anything else, unless `server` or `client` is at its agent cap. A started
+  # agent counts until its process exits. Returns `{:ok, result}` or
+  # `{:error, :server | :client}`.
+  def with_agent(server, client, limits, fun) do
+    case GenServer.call(__MODULE__, {:reserve_agent, server, client, limits, self()}) do
+      {:ok, reservation} ->
+        result = fun.()
+        GenServer.call(__MODULE__, {:agent_started, reservation, result})
+        {:ok, result}
+
+      {:error, _scope} = refused ->
+        refused
+    end
+  end
+
+  @doc false
   def session_started(_event, _measurements, %{module: server, session_id: session_id}, _config) do
     GenServer.call(__MODULE__, {:session_started, server, session_id, self()})
   catch
@@ -104,7 +145,7 @@ defmodule Legion.MCP.Admission do
         nil
       )
 
-    {:ok, %{sessions: %{}, streams: %{}, monitors: %{}, counts: %{}}}
+    {:ok, %{sessions: %{}, streams: %{}, agents: %{}, monitors: %{}, counts: %{}}}
   end
 
   @impl GenServer
@@ -174,11 +215,61 @@ defmodule Legion.MCP.Admission do
     end
   end
 
-  def handle_call({:close_stream, session_id, pid}, _from, state) do
+  def handle_call({:close_stream, key, pid}, _from, state) do
     state =
-      case state.streams[session_id] do
-        %{pid: ^pid} -> remove_stream(state, session_id)
+      case state.streams[key] do
+        %{pid: ^pid} -> remove_stream(state, key)
         _other -> state
+      end
+
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:open_listen_stream, key, server, client, limits, pid}, _from, state) do
+    case room(state, :streams, server, client, limits) do
+      :ok -> {:reply, :ok, add_stream(state, key, server, client, pid)}
+      {:error, _scope} = refused -> {:reply, refused, state}
+    end
+  end
+
+  def handle_call({:reserve_agent, server, client, limits, request}, _from, state) do
+    case room(state, :agents, server, client, limits) do
+      :ok ->
+        reservation = make_ref()
+        monitor = Process.monitor(request)
+        agent = %{server: server, client: client, monitor: monitor}
+
+        state =
+          state
+          |> put_in([:agents, reservation], agent)
+          |> put_in([:monitors, monitor], {:agent, reservation})
+          |> tally(:agents, server, client, 1)
+
+        {:reply, {:ok, reservation}, state}
+
+      {:error, _scope} = refused ->
+        {:reply, refused, state}
+    end
+  end
+
+  # Until now the reservation followed the request that made it; a started
+  # agent is followed instead, and a failed start gives the slot back.
+  def handle_call({:agent_started, reservation, result}, _from, state) do
+    state =
+      case {state.agents[reservation], result} do
+        {nil, _result} ->
+          state
+
+        {agent, {:ok, pid}} when is_pid(pid) ->
+          Process.demonitor(agent.monitor, [:flush])
+          monitor = Process.monitor(pid)
+
+          %{state | monitors: Map.delete(state.monitors, agent.monitor)}
+          |> put_in([:agents, reservation], %{agent | monitor: monitor})
+          |> put_in([:monitors, monitor], {:agent, reservation})
+
+        {_agent, _failed} ->
+          drop_agent(state, reservation)
       end
 
     {:reply, :ok, state}
@@ -191,6 +282,7 @@ defmodule Legion.MCP.Admission do
         {:request, session_id} -> request_done(state, session_id)
         {:session, session_id} -> drop_session(state, session_id)
         {:stream, session_id} -> remove_stream(state, session_id)
+        {:agent, reservation} -> drop_agent(state, reservation)
         nil -> state
       end
 
@@ -227,6 +319,14 @@ defmodule Legion.MCP.Admission do
 
     %{state | sessions: sessions, monitors: Map.drop(state.monitors, monitors)}
     |> tally(:sessions, session.server, session.client, -1)
+  end
+
+  defp drop_agent(state, reservation) do
+    {agent, agents} = Map.pop(state.agents, reservation)
+    Process.demonitor(agent.monitor, [:flush])
+
+    %{state | agents: agents, monitors: Map.delete(state.monitors, agent.monitor)}
+    |> tally(:agents, agent.server, agent.client, -1)
   end
 
   # Anubis writes only to the newest stream of a session and leaves the one it
