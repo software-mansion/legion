@@ -69,6 +69,7 @@ defmodule Legion.MixProject do
       Sandbox: [~r/^Legion\.Sandbox/, ~r/^Legion\.EvalGuard/],
       Runtime: [
         Legion.AgentServer,
+        Legion.EvaluationSlots,
         Legion.Executor,
         Legion.Recovery,
         Legion.Telemetry

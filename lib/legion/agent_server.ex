@@ -14,7 +14,7 @@ defmodule Legion.AgentServer do
 
   require Logger
 
-  alias Legion.{Eval, Executor, Store, Telemetry}
+  alias Legion.{Eval, EvaluationSlots, Executor, Store, Telemetry}
   alias Legion.RateLimiter
   alias Legion.RateLimiter.ExceededError
   alias Legion.RateLimiter.Policy
@@ -62,6 +62,7 @@ defmodule Legion.AgentServer do
     {rate_limit_opts, opts} = Keyword.pop(opts, :rate_limit)
     {agent_id, opts} = Keyword.pop(opts, :agent_id)
     {vault, opts} = Keyword.pop(opts, :vault, [])
+    {principal, opts} = Keyword.pop_lazy(opts, :principal, &EvaluationSlots.principal/0)
 
     store = store || Vault.get(:store) || Application.get_env(:legion, :store)
 
@@ -90,7 +91,7 @@ defmodule Legion.AgentServer do
     gen_opts = [name: Legion.AgentIndex.name(agent_id)]
     config = Legion.Agent.resolve_config(agent_module, opts)
     Legion.Agent.warn_unknown_keys(config)
-    config = Map.put(config, :rate_limit, rate_limit)
+    config = Map.merge(config, %{rate_limit: rate_limit, principal: principal})
 
     callers = inherited_callers()
 
@@ -218,6 +219,7 @@ defmodule Legion.AgentServer do
 
     Legion.Agent.seed_tool_configs(agent_module)
     Vault.unsafe_put(:rate_limit, config.rate_limit)
+    EvaluationSlots.put_principal(config.principal)
 
     Vault.unsafe_put(:sub_agents, %{
       max: config.max_sub_agents,

@@ -10,17 +10,18 @@ defmodule Legion.Executor do
   """
 
   alias Legion.{Eval, OpenTelemetry, Telemetry}
-  alias Legion.Sandbox.Runner
+  alias Legion.Sandbox.{Lua, Runner}
 
   @default_config %{
     model: "openai:gpt-5.6-luna",
     max_iterations: 10,
     max_retries: 3,
-    sandbox: Legion.Sandbox.Lua,
+    sandbox: Lua,
     sandbox_timeout: 60_000,
     sandbox_max_heap: Runner.default_max_heap(),
     sandbox_max_reductions: :infinity,
     sandbox_priority: :low,
+    sandbox_max_tool_calls: Lua.default_max_tool_calls(),
     eval_guard: nil,
     binding_scope: :turn,
     max_message_length: 40_000,

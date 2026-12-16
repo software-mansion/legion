@@ -26,6 +26,9 @@ defmodule Legion.Sandbox.Lua do
     `Legion.Sandbox.Runner`, same as `Legion.Sandbox.Elixir`. The VM
     additionally refuses to build any single string larger than half the
     memory budget, before allocating it.
+  - **Tool calls** - one evaluation makes at most `:max_tool_calls` of them
+    (default: `1_000`). Calls past it raise a Lua error instead of reaching
+    the tool.
 
   ## Examples
 
@@ -52,6 +55,12 @@ defmodule Legion.Sandbox.Lua do
   EEx.function_from_file(:defp, :constraints, Path.join(__DIR__, "lua/constraints.eex"))
 
   @max_code_size 64 * 1024
+
+  @default_max_tool_calls 1_000
+  @tool_calls_key {__MODULE__, :tool_calls}
+
+  @doc false
+  def default_max_tool_calls, do: @default_max_tool_calls
 
   # Defined by `use Legion.Tool`, not part of a tool's callable surface.
   @tool_meta_functions [
@@ -95,7 +104,9 @@ defmodule Legion.Sandbox.Lua do
 
   `timeout_ms` controls the maximum execution time (`:infinity` to disable).
   `tools` are Elixir modules bridged in as global Lua tables. `limits` bound
-  the evaluating process - see `Legion.Sandbox.Runner.run/3`.
+  the evaluating process - see `Legion.Sandbox.Runner.run/3` - and take
+  `:max_tool_calls`, how many tool calls the code may make (`:infinity` to
+  disable, default: `1_000`).
 
   Returns `{:ok, {result, bindings}}` where `result` is the chunk's `return`
   value (`nil` when it returns nothing) and `bindings` holds the user-defined
@@ -106,13 +117,19 @@ defmodule Legion.Sandbox.Lua do
       when is_binary(code) and is_list(tools) do
     with :ok <- check(code, tools) do
       max_heap_bytes = Keyword.get(limits, :max_heap, Runner.default_max_heap())
-      Runner.run(fn -> eval(code, tools, bindings, max_heap_bytes) end, timeout_ms, limits)
+      max_tool_calls = Keyword.get(limits, :max_tool_calls, @default_max_tool_calls)
+
+      Runner.run(
+        fn -> eval(code, tools, bindings, max_heap_bytes, max_tool_calls) end,
+        timeout_ms,
+        limits
+      )
     end
   end
 
-  defp eval(code, tools, bindings, max_heap_bytes) do
+  defp eval(code, tools, bindings, max_heap_bytes, max_tool_calls) do
     tools = Enum.filter(tools, &elixir_module?/1)
-    lua = init(tools, max_heap_bytes)
+    lua = init(tools, max_heap_bytes, max_tool_calls)
     baseline = global_names(lua)
     lua = restore(lua, bindings, baseline)
     module_refs = module_refs(tools)
@@ -141,11 +158,11 @@ defmodule Legion.Sandbox.Lua do
     :exit, reason -> {:error, {:exit, reason}}
   end
 
-  defp init(tools, max_heap_bytes) do
+  defp init(tools, max_heap_bytes, max_tool_calls) do
     new_vm(max_heap_bytes)
     |> Lua.sandbox([:print])
     |> Lua.sandbox([:debug])
-    |> register_tools(tools)
+    |> register_tools(tools, max_tool_calls)
   end
 
   # Checks names as `export` does: rows saved before it did may hold others.
@@ -200,7 +217,7 @@ defmodule Legion.Sandbox.Lua do
 
   defp elixir_module?(module), do: String.starts_with?(Atom.to_string(module), "Elixir.")
 
-  defp register_tools(lua, tools) do
+  defp register_tools(lua, tools, max_tool_calls) do
     module_refs = module_refs(tools)
 
     for tool <- tools, reduce: lua do
@@ -217,7 +234,7 @@ defmodule Legion.Sandbox.Lua do
             Lua.set!(
               lua,
               [short_name, Atom.to_string(name)],
-              bridge(tool, short_name, name, arities, module_refs)
+              bridge(tool, short_name, name, arities, module_refs, max_tool_calls)
             )
         end
     end
@@ -244,8 +261,9 @@ defmodule Legion.Sandbox.Lua do
     Legion.Tool in behaviours
   end
 
-  defp bridge(tool, short_name, name, arities, module_refs) do
+  defp bridge(tool, short_name, name, arities, module_refs, max_tool_calls) do
     fn encoded_args, lua ->
+      count_tool_call!(short_name, name, max_tool_calls)
       args = for arg <- Lua.decode_list!(lua, encoded_args), do: lua_to_elixir(arg, module_refs)
 
       if length(args) in arities do
@@ -267,6 +285,24 @@ defmodule Legion.Sandbox.Lua do
                 "got #{length(args)}"
       end
     end
+  end
+
+  # The bridge runs in the evaluating process, which `Legion.Sandbox.Runner`
+  # spawns for this execution alone, so its dictionary counts this
+  # execution's calls.
+  defp count_tool_call!(_short_name, _name, :infinity), do: :ok
+
+  defp count_tool_call!(short_name, name, max_tool_calls) do
+    count = Process.get(@tool_calls_key, 0) + 1
+
+    if count > max_tool_calls do
+      raise Lua.RuntimeException,
+            "#{short_name}.#{name}: this execution reached its limit of #{max_tool_calls} " <>
+              "tool calls; narrow the query, pass a list to a function that takes one, " <>
+              "or split the work across executions"
+    end
+
+    Process.put(@tool_calls_key, count)
   end
 
   defp global_names(lua), do: Map.keys(State.globals(lua.state))

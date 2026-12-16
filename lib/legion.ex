@@ -7,7 +7,7 @@ defmodule Legion do
 
   use Supervisor
 
-  alias Legion.{AgentIndex, AgentServer, Telemetry}
+  alias Legion.{AgentIndex, AgentServer, EvaluationSlots, Telemetry}
   alias Legion.Store.Payload
 
   @doc """
@@ -48,6 +48,7 @@ defmodule Legion do
   @impl Supervisor
   def init(_opts) do
     children = [
+      {EvaluationSlots, []},
       {Legion.Recovery, Application.fetch_env(:legion, :recovery)},
       {Registry, keys: :duplicate, name: Legion.MCP.Sessions},
       {DynamicSupervisor, name: Legion.AgentSupervisor, strategy: :one_for_one}
@@ -125,6 +126,10 @@ defmodule Legion do
       tools and sandbox read it with `Vault.get/1`. The way to hand an agent
       something request-specific, a current user say, when it is not started
       from the process that holds it.
+    - `:principal` - who the agent works for, any term such as a user id.
+      The evaluations of all agents with one principal run at most
+      `:max_evaluations_per_principal` at once; see `Legion.EvaluationSlots`.
+      Sub-agents inherit it (default: none, so only the node cap applies).
     - `:idle_timeout` - milliseconds without a call after which the agent stops
       normally. With a store, its state is on record and a later start under
       the same `:agent_id` continues it (default: `:infinity`).
@@ -332,7 +337,8 @@ defmodule Legion do
   `opts` are passed through to `start_link/2`. Rate-limit rules are not
   persisted, so the resumed agent is checked on its later turns only when
   `:rate_limit` is passed here again; otherwise it runs without rate limiting.
-  The vault is not persisted either, so pass `:vault` again.
+  The vault and the principal are not persisted either, so pass `:vault`
+  and `:principal` again.
 
   Pass `:store` or configure one globally. Returns:
 

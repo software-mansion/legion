@@ -37,7 +37,7 @@ defmodule Legion.SupervisorTest do
     assert [] = Application.spec(:legion, :mod)
   end
 
-  test "starts the agent supervisor, and recovery with its configured options after a client repo" do
+  test "starts the evaluation slots, the agent supervisor, and recovery with its configured options after a client repo" do
     Process.register(self(), :legion_supervisor_test)
     Application.put_env(:legion, :recovery, stores: [RecoveryStore], store_scan_limit: 3)
 
@@ -49,5 +49,6 @@ defmodule Legion.SupervisorTest do
     assert_receive {:recovery_scanned, 3, repo_pid}
     assert is_pid(repo_pid)
     assert is_pid(Process.whereis(Legion.AgentSupervisor))
+    assert is_pid(Process.whereis(Legion.EvaluationSlots))
   end
 end

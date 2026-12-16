@@ -144,6 +144,14 @@ def config, do: %{model: "google:gemini-3.5-flash", max_iterations: 5}
 
 `model` is a `provider:model` string, and any [ReqLLM](https://hexdocs.pm/req_llm) provider works, [local models](https://hexdocs.pm/legion/local_llms.html) included. To set request options such as reasoning effort, give a tuple instead: `{:openai, "gpt-5.6-luna", reasoning_effort: :low}`. See [`Legion.Agent`](https://hexdocs.pm/legion/Legion.Agent.html) for the other options and callbacks, like `system_prompt/0` and `output_schema/0` (structured output).
 
+Lua code makes at most 1,000 tool calls per evaluation; `sandbox_max_tool_calls` changes that. The node runs at most one evaluation per scheduler at once, and one principal, such as a user, at most half of those. Both node caps go straight under `config :legion`, not in its `:config` map, and are read when Legion starts:
+
+```elixir
+config :legion, max_concurrent_evaluations: 16, max_evaluations_per_principal: 4
+```
+
+Set an agent's principal with `Legion.start_link(agent, principal: user.id)`. See [`Legion.EvaluationSlots`](https://hexdocs.pm/legion/Legion.EvaluationSlots.html).
+
 ## Guides
 
 - [Installation](https://hexdocs.pm/legion/installation.html)

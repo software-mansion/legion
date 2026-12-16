@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Breaking
+
+- **Lua code makes at most 1,000 tool calls per evaluation** - calls past `sandbox_max_tool_calls` raise an error in the code instead of reaching the tool; set it per agent or in `config :legion, :config`, `:infinity` disables it
+- **The node runs at most one evaluation per scheduler at once** - set `config :legion, :max_concurrent_evaluations`, and `:max_evaluations_per_principal` for one principal (default: half of it, at least 1); see [`Legion.EvaluationSlots`](https://hexdocs.pm/legion/Legion.EvaluationSlots.html)
+  - The new `:principal` option of [`Legion.start_link/2`](https://hexdocs.pm/legion/Legion.html#start_link/2) names whose evaluations count together; sub-agents inherit it
+  - An evaluation waits for a slot within its `sandbox_timeout`, and fails without running when none frees up
+  - Sub-agents evaluate on their parent's slot, so delegating can't deadlock
+  - An evaluation holds its slot while its tools wait, including a `Legion.Tools.HumanTool` question nobody has answered; size the cap for those, and give agents a principal
+
+### Other changes
+
 - `Legion.Telemetry.attach_default_logger/1` no longer crashes and detaches on an agent whose `model` is a `{provider, model, options}` tuple, and logs only its provider and model
 
 ## v0.7.0 - 2026-11-17

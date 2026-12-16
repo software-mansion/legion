@@ -54,9 +54,10 @@ defmodule Legion.Agent do
         (default: `Legion.Sandbox.Lua`)
       - `max_iterations` - max successful execution steps per turn (default: `10`)
       - `max_retries` - max consecutive failures before giving up (default: `3`)
-      - `sandbox_timeout` - timeout in ms for code execution. Set `:infinity` to
-        disable it, leaving `sandbox_max_reductions` as the only limit that stops
-        an eval that never returns (default: `60_000`)
+      - `sandbox_timeout` - timeout in ms for code execution, including any wait
+        for one of the node's evaluation slots (see `Legion.EvaluationSlots`).
+        Set `:infinity` to disable it, leaving `sandbox_max_reductions` as the
+        only limit that stops an eval that never returns (default: `60_000`)
       - `sandbox_max_heap` - memory budget in bytes for the process evaluating
         generated code. The VM kills the eval when its heap and stack exceed the
         budget; the binaries it references are polled separately (~50ms granularity)
@@ -75,6 +76,11 @@ defmodule Legion.Agent do
         out the rest of the node, at the cost of it taking longer under load -
         raise it to `:normal` if evals are hitting `sandbox_timeout` on a busy
         system (default: `:low`)
+      - `sandbox_max_tool_calls` - how many tool calls one evaluation may
+        make. Calls past it raise an error in the code instead of reaching
+        the tool. Enforced by `Legion.Sandbox.Lua` only: in
+        `Legion.Sandbox.Elixir` tools are plain function calls. Set
+        `:infinity` to disable (default: `1_000`)
       - `binding_scope` - how long variable bindings from code execution live
         (default: `:turn`):
         - `:iteration` - bindings reset between every code execution
@@ -161,10 +167,11 @@ defmodule Legion.Agent do
     max_bindings_bytes: 1,
     max_message_length: 1,
     max_sub_agents: 0,
+    sandbox_max_tool_calls: 0,
     sub_agent_idle_timeout: 1
   ]
 
-  @known_config_keys ~w(binding_scope eval_guard idle_timeout max_bindings_bytes max_iterations max_message_length max_retries max_sub_agents model sandbox sandbox_max_heap sandbox_max_reductions sandbox_priority sandbox_timeout start_mode sub_agent_idle_timeout tool_docs)a
+  @known_config_keys ~w(binding_scope eval_guard idle_timeout max_bindings_bytes max_iterations max_message_length max_retries max_sub_agents model sandbox sandbox_max_heap sandbox_max_reductions sandbox_max_tool_calls sandbox_priority sandbox_timeout start_mode sub_agent_idle_timeout tool_docs)a
 
   @doc false
   # Resolves the effective config for `agent_module`: Executor defaults, then the
