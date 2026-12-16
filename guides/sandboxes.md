@@ -106,6 +106,19 @@ Both sandboxes run under `Legion.Sandbox.Runner` with the same limits:
 `sandbox_timeout`, `sandbox_max_heap` (off-heap binaries included),
 `sandbox_max_reductions` and `sandbox_priority`.
 
+The Lua sandbox also caps the tool calls one evaluation makes with
+`sandbox_max_tool_calls`, 1,000 by default. Calls past it raise an error
+the model reads, asking it to narrow the query, pass a list to a function
+that takes one, or split the work. The Elixir sandbox calls tools as plain
+functions, so nothing counts them there.
+
+Across agents, the node runs at most `max_concurrent_evaluations`
+evaluations at once, one per scheduler by default, and at most
+`max_evaluations_per_principal` for one principal, the `:principal` an
+agent is started with, such as a user id. An evaluation that finds no
+slot free waits for one within its `sandbox_timeout`. See
+`Legion.EvaluationSlots`.
+
 Both sandboxes interpret the model's code, but in the Elixir sandbox a call
 like `Enum.sum/1` hands the bulk of the work to compiled stdlib code. In
 Lua, a loop over data runs entirely in the interpreter and costs far more.

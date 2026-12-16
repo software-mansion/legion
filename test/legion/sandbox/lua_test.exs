@@ -30,6 +30,19 @@ defmodule Legion.Sandbox.LuaTest.ListTool do
   end
 end
 
+defmodule Legion.Sandbox.LuaTest.CountTool do
+  use Legion.Tool
+
+  def description, do: "CountTool - test bridge tool."
+
+  # The eval's first caller is the process that ran the sandbox: the test.
+  def tick do
+    [caller | _callers] = Process.get(:"$callers")
+    send(caller, :tick)
+    :ok
+  end
+end
+
 # NOT a Legion.Tool - stands in for a sub-agent module that only reaches the
 # sandbox via AgentTool.extra_allowed_modules/0, where it is meant to be a bare
 # module *reference* for `AgentTool.call(FakeSubAgent, task)`, never a callable.
@@ -43,9 +56,11 @@ defmodule Legion.Sandbox.LuaTest do
   doctest Legion.Sandbox.Lua, import: true
 
   alias Legion.Sandbox.Lua
+  alias Legion.Sandbox.LuaTest.CountTool
   alias Legion.Sandbox.LuaTest.EchoTool
   alias Legion.Sandbox.LuaTest.FakeSubAgent
   alias Legion.Sandbox.LuaTest.ListTool
+  alias Legion.Test.Support.MathAgent
 
   test "multiple return values become a list" do
     assert {:ok, {[1, 2], _}} = Lua.execute("return 1, 2", 15_000)
@@ -296,5 +311,69 @@ defmodule Legion.Sandbox.LuaTest do
              )
 
     assert message =~ "reduction (CPU) limit"
+  end
+
+  describe "max_tool_calls" do
+    test "stops a busy loop of tool calls at 1_000, the default" do
+      assert {:error, message} =
+               Lua.execute("while true do CountTool.tick() end", 15_000, [CountTool])
+
+      assert message =~
+               "CountTool.tick: this execution reached its limit of 1000 tool calls; narrow the " <>
+                 "query, pass a list to a function that takes one, or split the work across executions"
+
+      assert ticks() == 1_000
+    end
+
+    test "lets exactly that many calls reach the tool, and refuses every one after" do
+      code = """
+      for i = 1, 3 do CountTool.tick() end
+      local refused = 0
+      for i = 1, 5 do
+        if not pcall(CountTool.tick) then refused = refused + 1 end
+      end
+      return refused
+      """
+
+      assert {:ok, {5, _bindings}} = Lua.execute(code, 15_000, [CountTool], [], max_tool_calls: 3)
+      assert ticks() == 3
+    end
+
+    test "counts each execution's calls on their own" do
+      for _execution <- 1..2 do
+        assert {:ok, _result} =
+                 Lua.execute("CountTool.tick() CountTool.tick()", 15_000, [CountTool], [],
+                   max_tool_calls: 2
+                 )
+      end
+
+      assert ticks() == 4
+    end
+
+    test ":infinity disables it" do
+      code = "for i = 1, 1500 do CountTool.tick() end"
+
+      assert {:ok, _result} =
+               Lua.execute(code, 15_000, [CountTool], [], max_tool_calls: :infinity)
+
+      assert ticks() == 1_500
+    end
+
+    test "is the agent's sandbox_max_tool_calls" do
+      {:ok, agent} = Legion.start_link(MathAgent, sandbox_max_tool_calls: 1)
+
+      assert {:error, text} =
+               Legion.eval(agent, "MathTool.random_add(1, 2)\nreturn MathTool.random_add(1, 2)")
+
+      assert text =~ "MathTool.random_add: this execution reached its limit of 1 tool calls"
+    end
+  end
+
+  defp ticks(count \\ 0) do
+    receive do
+      :tick -> ticks(count + 1)
+    after
+      0 -> count
+    end
   end
 end

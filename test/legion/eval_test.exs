@@ -62,7 +62,8 @@ defmodule Legion.EvalTest do
       sandbox_timeout: 1_234,
       sandbox_max_heap: 10,
       sandbox_max_reductions: 20,
-      sandbox_priority: :normal
+      sandbox_priority: :normal,
+      sandbox_max_tool_calls: 30
     })
     |> Map.merge(overrides)
   end
@@ -96,7 +97,7 @@ defmodule Legion.EvalTest do
       Eval.run(ExtraAgent, "x = 1", config(), [])
 
       assert_received {:execute, _code, 1_234, _allowed, _bindings, limits}
-      assert limits == [max_heap: 10, max_reductions: 20, priority: :normal]
+      assert limits == [max_heap: 10, max_reductions: 20, priority: :normal, max_tool_calls: 30]
     end
 
     test "returns the value and the bindings the sandbox produced" do

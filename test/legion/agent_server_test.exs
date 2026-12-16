@@ -446,7 +446,8 @@ defmodule Legion.AgentServerTest do
             {:idle_timeout, [nil, 0, -1, "100"], "a positive integer"},
             {:max_bindings_bytes, [nil, 0], "a positive integer"},
             {:sub_agent_idle_timeout, [nil, 0], "a positive integer"},
-            {:max_sub_agents, [nil, -1, 1.5], "a non-negative integer"}
+            {:max_sub_agents, [nil, -1, 1.5], "a non-negative integer"},
+            {:sandbox_max_tool_calls, [nil, -1, "1000"], "a non-negative integer"}
           ],
           value <- bad_values do
         message = "expected #{inspect(key)} to be #{expected} or :infinity"
@@ -456,7 +457,12 @@ defmodule Legion.AgentServerTest do
         end
       end
 
-      for {key, value} <- [idle_timeout: :infinity, idle_timeout: 50, max_sub_agents: 0] do
+      for {key, value} <- [
+            idle_timeout: :infinity,
+            idle_timeout: 50,
+            max_sub_agents: 0,
+            sandbox_max_tool_calls: 0
+          ] do
         assert {:ok, pid} = Legion.start_link(MathAgent, [{key, value}])
         GenServer.stop(pid)
       end

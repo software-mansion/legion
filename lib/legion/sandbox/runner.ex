@@ -14,12 +14,17 @@ defmodule Legion.Sandbox.Runner do
       `:infinity` to disable (default: `:infinity`)
     - `:priority` — scheduler priority for the eval, any value `Process.flag/2`
       accepts (default: `:low`, so generated code yields to the rest of the node)
+
+  Each evaluation first takes one of the node's evaluation slots; see
+  `Legion.EvaluationSlots`. Waiting for it counts against the timeout.
   """
 
-  alias Legion.Telemetry
+  alias Legion.{EvaluationSlots, Telemetry}
 
   # Generated code runs with a memory budget by default
   @default_max_heap 256_000_000
+
+  @slot_timeout_error "evaluation timed out after "
 
   @doc false
   def default_max_heap, do: @default_max_heap
@@ -29,14 +34,13 @@ defmodule Legion.Sandbox.Runner do
 
   `eval_fun` must return `{:ok, {value, bindings}}` or `{:error, reason}`;
   that result is passed through. The runner adds `{:error, :timeout}`,
-  `{:error, reason}` for exceeded limits, and `{:error, {:process_crashed,
-  reason}}` for crashes.
+  `{:error, reason}` for exceeded limits, `{:error, {:process_crashed,
+  reason}}` for crashes, and `{:error, reason}` when no evaluation slot
+  freed up within `timeout_ms` or the slot server failed during the wait,
+  in which case `eval_fun` never ran.
   """
   def run(eval_fun, timeout_ms, limits \\ [])
       when is_function(eval_fun, 0) and (is_integer(timeout_ms) or timeout_ms == :infinity) do
-    parent = self()
-    callers = [parent | Process.get(:"$callers", [])]
-
     # 0 is ambiguous: "no limit" to the BEAM's max_heap_size flag, but a
     # budget here would floor at the VM minimum heap and kill nearly every
     # eval - refuse it rather than guess.
@@ -48,6 +52,23 @@ defmodule Legion.Sandbox.Runner do
 
     max_reductions = Keyword.get(limits, :max_reductions, :infinity)
     priority = Keyword.get(limits, :priority, :low)
+    evaluate = &evaluate(eval_fun, &1, max_heap_bytes, max_reductions, priority)
+
+    case EvaluationSlots.run(timeout_ms, evaluate) do
+      :timeout ->
+        {:error,
+         @slot_timeout_error <>
+           "#{timeout_ms} ms waiting for a free evaluation slot; " <>
+           "the code did not run, so try again"}
+
+      result ->
+        result
+    end
+  end
+
+  defp evaluate(eval_fun, timeout_ms, max_heap_bytes, max_reductions, priority) do
+    parent = self()
+    callers = [parent | Process.get(:"$callers", [])]
 
     # Tool code (and any agent it calls) runs under the caller's
     # OpenTelemetry context, so its spans nest under the eval's.
@@ -133,6 +154,7 @@ defmodule Legion.Sandbox.Runner do
   @doc false
   # What kind of failure an eval error from `run/5` is, for telemetry.
   def error_kind(:timeout), do: :timeout
+  def error_kind(@slot_timeout_error <> _), do: :timeout
   def error_kind({:process_crashed, _reason}), do: :crash
   def error_kind(@limit_error <> _), do: :limit
   def error_kind(_error), do: :runtime

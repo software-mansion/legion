@@ -23,10 +23,17 @@ defmodule Legion.Sandbox do
       def config, do: %{sandbox: Legion.Sandbox.Elixir}
 
   Both built-ins evaluate inside `Legion.Sandbox.Runner`, which enforces the
-  timeout, memory, and CPU limits regardless of language. Nothing above
+  timeout, memory, and CPU limits regardless of language, and takes one of
+  the node's evaluation slots (see `Legion.EvaluationSlots`). Nothing above
   `c:execute/5` enforces them, so a custom sandbox should wrap its evaluation
   in `Legion.Sandbox.Runner.run/3` too - otherwise the `timeout_ms` and
   `limits` it is handed have no effect.
+
+  `limits` also carry `:max_tool_calls`, how many tool calls one evaluation
+  may make. Only the sandbox sees its code reach a tool, so counting them is
+  its own job: `Legion.Sandbox.Lua` does it in its bridge to the tools.
+  `Legion.Sandbox.Elixir` has no such bridge, since its code calls tools as
+  plain functions, and leaves them uncounted.
 
   ## Bindings
 

@@ -19,7 +19,13 @@ defmodule Legion.Tools.HumanTool do
 
   `ask/1` blocks inside the code evaluation, so the agent's `sandbox_timeout`
   (60 seconds by default) still applies and kills the eval regardless of this
-  setting. Raise it, or set it to `:infinity`, for agents that wait on humans.
+  setting. Raise it for agents that wait on humans, and set `:timeout`
+  lower than it. The evaluation keeps one of the node's evaluation
+  slots while it waits, so a question nobody answers frees its slot only
+  when that wait times out. Size `:max_concurrent_evaluations` for the
+  questions that may be pending at once, and give agents a `:principal` so
+  one user's questions take at most `:max_evaluations_per_principal` of
+  them; see `Legion.EvaluationSlots`.
 
   ## Usage (for LLM agent)
 

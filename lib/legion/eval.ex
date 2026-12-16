@@ -9,7 +9,7 @@ defmodule Legion.Eval do
     1. Static validation via `c:Legion.Sandbox.check/2`.
     2. The optional `Legion.EvalGuard` review.
     3. Evaluation via `c:Legion.Sandbox.execute/5`, with the timeout, heap,
-       reduction and priority limits taken from `config`.
+       reduction, priority and tool call limits taken from `config`.
     4. A size check of the variables the code leaves behind against
        `:max_bindings_bytes`.
 
@@ -41,7 +41,8 @@ defmodule Legion.Eval do
       sandbox_limits = [
         max_heap: config.sandbox_max_heap,
         max_reductions: config.sandbox_max_reductions,
-        priority: config.sandbox_priority
+        priority: config.sandbox_priority,
+        max_tool_calls: config.sandbox_max_tool_calls
       ]
 
       guard_context = %{agent: agent_module, agent_id: Vault.get(:agent_id), tools: tools}
