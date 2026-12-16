@@ -36,7 +36,8 @@ defmodule Legion.Sandbox.Runner do
   that result is passed through. The runner adds `{:error, :timeout}`,
   `{:error, reason}` for exceeded limits, `{:error, {:process_crashed,
   reason}}` for crashes, and `{:error, reason}` when no evaluation slot
-  freed up within `timeout_ms`, in which case `eval_fun` never ran.
+  freed up within `timeout_ms` or the slot server failed during the wait,
+  in which case `eval_fun` never ran.
   """
   def run(eval_fun, timeout_ms, limits \\ [])
       when is_function(eval_fun, 0) and (is_integer(timeout_ms) or timeout_ms == :infinity) do

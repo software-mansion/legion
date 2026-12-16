@@ -47,7 +47,8 @@ defmodule Legion.EvaluationSlots do
   The wait counts against the `sandbox_timeout`: the evaluation gets what
   is left of it. When no slot frees up in time, the code does not run and
   the caller gets `{:error, "evaluation timed out after <timeout> ms waiting
-  for a free evaluation slot; the code did not run, so try again"}`.
+  for a free evaluation slot; the code did not run, so try again"}`. It gets
+  the same error when the slot server fails during the wait.
 
   ## Sub-agents run on their parent's slot
 
@@ -94,39 +95,45 @@ defmodule Legion.EvaluationSlots do
 
   @doc false
   # Runs `fun` on a slot, passing it the milliseconds of `timeout` the wait
-  # left, and returns what it returns, or `:timeout` when no slot freed up in
-  # time and `fun` never ran.
+  # left, and returns what it returns, or `:timeout` when `fun` never ran:
+  # no slot freed up while time was left, or the server failed mid-call.
   def run(timeout, fun) when is_function(fun, 1) do
-    waiting_since = System.monotonic_time(:millisecond)
+    deadline = deadline(timeout)
 
-    case take(timeout) do
+    case take(deadline) do
       :granted ->
         try do
-          fun.(remaining(timeout, waiting_since))
+          start(fun, remaining(deadline))
         after
           release()
         end
 
       :unavailable ->
-        fun.(remaining(timeout, waiting_since))
+        fun.(remaining(deadline))
 
       :timeout ->
         :timeout
     end
   end
 
-  defp take(timeout) do
+  defp take(deadline) do
     case Process.whereis(__MODULE__) do
       nil ->
         :unavailable
 
       server ->
         lineage = [self() | Process.get(:"$callers", [])]
-        GenServer.call(server, {:take, lineage, principal(), timeout}, :infinity)
+
+        try do
+          GenServer.call(server, {:take, lineage, principal(), deadline}, :infinity)
+        catch
+          :exit, _reason -> :timeout
+        end
     end
-  catch
-    :exit, _reason -> :unavailable
   end
+
+  defp start(_fun, 0), do: :timeout
+  defp start(fun, budget), do: fun.(budget)
 
   defp release do
     GenServer.call(__MODULE__, :release, :infinity)
@@ -134,10 +141,11 @@ defmodule Legion.EvaluationSlots do
     :exit, _reason -> :ok
   end
 
-  defp remaining(:infinity, _waiting_since), do: :infinity
+  defp deadline(:infinity), do: :infinity
+  defp deadline(timeout), do: System.monotonic_time(:millisecond) + timeout
 
-  defp remaining(timeout, waiting_since),
-    do: max(timeout - (System.monotonic_time(:millisecond) - waiting_since), 0)
+  defp remaining(:infinity), do: :infinity
+  defp remaining(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)
 
   @impl GenServer
   def init(options) do
@@ -159,7 +167,7 @@ defmodule Legion.EvaluationSlots do
   end
 
   @impl GenServer
-  def handle_call({:take, lineage, principal, timeout}, {pid, _tag} = from, state) do
+  def handle_call({:take, lineage, principal, deadline}, {pid, _tag} = from, state) do
     waiter = %{
       from: from,
       pid: pid,
@@ -178,7 +186,7 @@ defmodule Legion.EvaluationSlots do
         {:noreply, grant(state, waiter, slot)}
 
       true ->
-        waiter = %{waiter | timer: expire_after(timeout, waiter.monitor)}
+        waiter = %{waiter | timer: expire_at(deadline, waiter.monitor)}
         {:noreply, %{state | waiting: state.waiting ++ [waiter]}}
     end
   end
@@ -307,10 +315,10 @@ defmodule Legion.EvaluationSlots do
     end
   end
 
-  defp expire_after(:infinity, _monitor), do: nil
+  defp expire_at(:infinity, _monitor), do: nil
 
-  defp expire_after(timeout, monitor),
-    do: Process.send_after(self(), {:expire, monitor}, max(timeout, 0))
+  defp expire_at(deadline, monitor),
+    do: Process.send_after(self(), {:expire, monitor}, remaining(deadline))
 
   defp cancel_timer(nil), do: :ok
   defp cancel_timer(timer), do: Process.cancel_timer(timer)

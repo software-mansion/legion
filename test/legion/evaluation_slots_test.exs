@@ -100,6 +100,39 @@ defmodule Legion.EvaluationSlotsTest do
       assert Task.await(first) == {:ok, {"first", []}}
     end
 
+    test "a slot granted once the timeout ran out does not run the code" do
+      server = start_slots(max_concurrent_evaluations: 1)
+      test = self()
+      # Leaves the request in the server's mailbox past its timeout.
+      :sys.suspend(server)
+      waiter = Task.async(fn -> EvaluationSlots.run(20, &send(test, {:ran, &1})) end)
+      await_queued(server)
+      Process.sleep(50)
+      :sys.resume(server)
+
+      assert Task.await(waiter) == :timeout
+      refute_received {:ran, _budget}
+      assert %{taken: 0, holders: holders} = :sys.get_state(server)
+      assert holders == %{}
+    end
+
+    test "an evaluation waiting when the server goes down fails without running" do
+      server = start_slots(max_concurrent_evaluations: 1)
+      first = hold("first")
+      first_eval = held("first")
+      late = hold("late")
+      await_waiting(1)
+
+      Process.exit(server, :kill)
+
+      assert {:error, error} = Task.await(late)
+      assert error =~ "the code did not run, so try again"
+      refute_received {:holding, "late", _eval}
+
+      let_go(first_eval)
+      assert Task.await(first) == {:ok, {"first", []}}
+    end
+
     test "waiting counts against the timeout: the evaluation gets what is left of it" do
       start_slots(max_concurrent_evaluations: 1)
       first = hold("first")
@@ -335,5 +368,10 @@ defmodule Legion.EvaluationSlotsTest do
 
   defp await_waiting(count) do
     unless length(:sys.get_state(EvaluationSlots).waiting) == count, do: await_waiting(count)
+  end
+
+  defp await_queued(server) do
+    unless Process.info(server, :message_queue_len) == {:message_queue_len, 1},
+      do: await_queued(server)
   end
 end
