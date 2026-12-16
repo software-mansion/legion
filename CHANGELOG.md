@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Requests to Claude (on Anthropic, Bedrock, Vertex, Azure and OpenRouter) mark the system prompt and the last message as cache breakpoints, so each step of a turn reads the conversation so far from the provider's cache. On Bedrock, only Claude models that ReqLLM's catalog lists with a cache-read price get them. OpenAI, Gemini and Amazon Nova on Bedrock already cache repeated prompts on their own. Usage entries show cache reads as `"cached_tokens"` and cache writes as `"cache_creation_tokens"`. Legion adds no breakpoints when a message part carries its own `cache_control`, or when the model tuple's `provider_options` or `config :req_llm, <provider>, provider_options:` set `anthropic_prompt_cache`, `anthropic_prompt_cache_ttl`, `anthropic_cache_messages`, `prompt_cache`, `prompt_cache_ttl` or `cache_messages`
+- A usage entry's `"input_tokens"` and `"total_tokens"` now count cache reads and writes for every provider, so `:max_tokens` rate limits count the whole prompt. Legion adds them in where the response left them out, for Claude on Anthropic, Bedrock, Vertex and Azure and for Bedrock Converse models, and marks those entries `"input_includes_cached" => true`
 - `Legion.Telemetry.attach_default_logger/1` no longer crashes and detaches on an agent whose `model` is a `{provider, model, options}` tuple, and logs only its provider and model
 
 ## v0.7.0 - 2026-11-17

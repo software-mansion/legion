@@ -83,6 +83,7 @@ defmodule Legion.MixProject do
     [
       {:ecto_sql, "~> 3.13"},
       {:req_llm, "~> 1.29"},
+      {:llm_db, ">= 2026.10.4"},
       {:vault, "~> 0.2"},
       {:jason, "~> 1.4"},
       {:telemetry, "~> 1.0"},

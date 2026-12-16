@@ -1604,6 +1604,69 @@ defmodule Legion.AgentServerTest do
       assert metadata.violations == [:max_agents]
     end
   end
+
+  describe "prompt caching" do
+    test "every request starts with the previous one, across iterations and turns" do
+      test_pid = self()
+
+      {:ok, script} =
+        Agent.start_link(fn ->
+          [
+            llm_eval_continue_response("x = 1"),
+            llm_response("first"),
+            llm_eval_continue_response("y = 2"),
+            llm_response("second")
+          ]
+        end)
+
+      stub(ReqLLM, :generate_object, fn _model, messages, _schema, _options ->
+        send(test_pid, {:request, messages})
+        Agent.get_and_update(script, fn [next | rest] -> {next, rest} end)
+      end)
+
+      pid = start_agent(MathAgent)
+      assert {:ok, "first"} = Legion.call(pid, "one")
+      assert {:ok, "second"} = Legion.call(pid, "two")
+
+      requests =
+        for _request <- 1..4 do
+          assert_received {:request, messages}
+          messages
+        end
+
+      for [earlier, later] <- Enum.chunk_every(requests, 2, 1, :discard) do
+        assert List.starts_with?(later, earlier)
+      end
+    end
+
+    test "a Claude request marks the system prompt and the last message, the stored conversation stays plain" do
+      test_pid = self()
+
+      {:ok, script} =
+        Agent.start_link(fn -> [llm_eval_continue_response("x = 1"), llm_response("done")] end)
+
+      stub(ReqLLM, :generate_object, fn _model, messages, _schema, _options ->
+        send(test_pid, {:request, messages})
+        Agent.get_and_update(script, fn [next | rest] -> {next, rest} end)
+      end)
+
+      pid = start_agent(MathAgent, model: "anthropic:claude-haiku-4-5")
+      assert {:ok, "done"} = Legion.call(pid, "one")
+
+      breakpoint = %{cache_control: %{type: "ephemeral"}}
+
+      for _request <- 1..2 do
+        assert_received {:request, [system | rest]}
+        {middle, [last]} = Enum.split(rest, -1)
+
+        assert [%ContentPart{type: :text, metadata: ^breakpoint}] = system.content
+        assert [%ContentPart{type: :text, metadata: ^breakpoint}] = last.content
+        assert Enum.all?(middle, &is_binary(&1.content))
+      end
+
+      assert Enum.all?(Legion.get_messages(pid), &is_binary(&1.content))
+    end
+  end
 end
 
 defmodule Legion.AgentServerGlobalTest do

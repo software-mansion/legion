@@ -81,7 +81,8 @@ defmodule Legion.RateLimiter.Postgres do
 
   `:max_tokens` is evaluated from recorded `"total_tokens"` usage whose `"at"`
   timestamp falls inside the policy's window; once that total reaches the
-  configured maximum, later calls raise.
+  configured maximum, later calls raise. `"total_tokens"` counts the whole
+  prompt, cache reads and writes included, plus the output.
 
   `:max_evals` is evaluated the same way from recorded `"evals"` usage.
 

@@ -9,7 +9,7 @@ defmodule Legion.Executor do
   context across turns.
   """
 
-  alias Legion.{Eval, OpenTelemetry, Telemetry}
+  alias Legion.{Eval, OpenTelemetry, PromptCache, Telemetry}
   alias Legion.Sandbox.Runner
 
   @default_config %{
@@ -133,7 +133,8 @@ defmodule Legion.Executor do
   checkpoint when present: `:awaiting_llm` continues from its saved iteration
   and retry counters, while `:completing` finishes without another LLM request.
   Pass `:nonexistent` (the default) to start a new loop. `:turn_usage` is the turn's combined
-  usage: one map per LLM request, in order, holding the tokens the response reported and
+  usage: one map per LLM request, in order, holding the tokens the response reported, with
+  cache reads and writes counted in `"input_tokens"` and `"total_tokens"`, and
   `"evals" => 1` when the request's action ran code. Each map's `"message_index"` is the
   position in the returned `messages` of the assistant message it produced, or `nil` when the
   response had no usable object.
@@ -244,7 +245,7 @@ defmodule Legion.Executor do
       fn ->
         case ReqLLM.generate_object(
                config.model,
-               messages,
+               PromptCache.mark(messages, config.model),
                action_schema(agent_module, config),
                telemetry: telemetry_opts()
              ) do
@@ -293,6 +294,7 @@ defmodule Legion.Executor do
     usage =
       (response.usage || %{})
       |> normalize_usage()
+      |> count_cached_prompt()
       |> Map.put("at", System.system_time(:millisecond))
 
     case extract_object(response) do
@@ -322,6 +324,31 @@ defmodule Legion.Executor do
 
   defp normalize_usage_key(key) when is_atom(key), do: Atom.to_string(key)
   defp normalize_usage_key(key), do: key
+
+  # Anthropic-shaped usage (Claude on Anthropic, Bedrock, Vertex and Azure;
+  # Bedrock Converse) leaves cache reads and writes out of its input and
+  # total. Stored usage counts them in, as OpenAI's does, so `:max_tokens`
+  # limits see the whole prompt and every entry reads the same way.
+  defp count_cached_prompt(usage) do
+    case ReqLLM.Usage.normalize(usage) do
+      %{
+        input_includes_cached: false,
+        input_tokens: input,
+        total_tokens: total,
+        cache_read_tokens: read,
+        cache_write_tokens: write
+      }
+      when is_integer(input) and is_integer(total) and is_integer(read) and is_integer(write) ->
+        Map.merge(usage, %{
+          "input_tokens" => input + read + write,
+          "total_tokens" => total + read + write,
+          "input_includes_cached" => true
+        })
+
+      _cache_included ->
+        usage
+    end
+  end
 
   defp checkpoint!(config, messages, bindings, executor_state, turn_usage) do
     case config[:checkpoint] do

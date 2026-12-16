@@ -567,6 +567,114 @@ defmodule Legion.ExecutorTest do
     end
   end
 
+  describe "usage of a cached prompt" do
+    # One 32,050-token prompt: 50 new tokens, 30,000 read from the cache and
+    # 2,000 written to it, then 20 output tokens. Each provider reports it in
+    # its own shape, which ReqLLM parses from the HTTP response. OpenAI has no
+    # cache writes, so its other 2,050 tokens are all new.
+    @action Jason.encode!(%{"action" => "return", "code" => "", "result" => "42"})
+
+    @anthropic %{
+      "id" => "msg_1",
+      "type" => "message",
+      "role" => "assistant",
+      "model" => "claude-haiku-4-5",
+      "content" => [%{"type" => "text", "text" => @action}],
+      "stop_reason" => "end_turn",
+      "usage" => %{
+        "input_tokens" => 50,
+        "output_tokens" => 20,
+        "cache_read_input_tokens" => 30_000,
+        "cache_creation_input_tokens" => 2_000
+      }
+    }
+
+    @converse %{
+      "output" => %{
+        "message" => %{
+          "role" => "assistant",
+          "content" => [
+            %{
+              "toolUse" => %{
+                "toolUseId" => "tool_1",
+                "name" => "structured_output",
+                "input" => Jason.decode!(@action)
+              }
+            }
+          ]
+        }
+      },
+      "stopReason" => "tool_use",
+      "usage" => %{
+        "inputTokens" => 50,
+        "outputTokens" => 20,
+        "totalTokens" => 32_070,
+        "cacheReadInputTokens" => 30_000,
+        "cacheWriteInputTokens" => 2_000
+      }
+    }
+
+    @openai %{
+      "id" => "resp_1",
+      "object" => "response",
+      "status" => "completed",
+      "model" => "gpt-5-mini",
+      "output" => [
+        %{
+          "type" => "function_call",
+          "id" => "fc_1",
+          "call_id" => "call_1",
+          "name" => "structured_output",
+          "arguments" => @action,
+          "status" => "completed"
+        }
+      ],
+      "usage" => %{
+        "input_tokens" => 32_050,
+        "output_tokens" => 20,
+        "total_tokens" => 32_070,
+        "input_tokens_details" => %{"cached_tokens" => 30_000}
+      }
+    }
+
+    for {label, model, credentials, body, written} <- [
+          {"Anthropic", "anthropic:claude-haiku-4-5", [api_key: "test"], @anthropic, 2_000},
+          {"Bedrock Converse", "amazon_bedrock:us.amazon.nova-pro-v1:0",
+           [api_key: "test", region: "us-east-1"], @converse, 2_000},
+          {"OpenAI", "openai:gpt-5-mini", [api_key: "test"], @openai, 0}
+        ] do
+      test "#{label} usage counts the whole prompt in input_tokens and total_tokens" do
+        body = unquote(Macro.escape(body))
+        credentials = unquote(credentials)
+
+        stub(ReqLLM, :generate_object, fn model, messages, schema, options ->
+          http = [req_http_options: [plug: &Req.Test.json(&1, body), retry: false]]
+          arguments = [model, messages, schema, options ++ credentials ++ http]
+          call_original(ReqLLM, :generate_object, arguments)
+        end)
+
+        assert {:ok, "42", _messages, [], [usage]} =
+                 Executor.run(MathAgent, executor_messages("cached"), %{model: unquote(model)})
+
+        assert %{
+                 "input_tokens" => 32_050,
+                 "output_tokens" => 20,
+                 "total_tokens" => 32_070,
+                 "cached_tokens" => 30_000,
+                 "cache_creation_tokens" => unquote(written)
+               } = usage
+
+        assert %{
+                 input_includes_cached: true,
+                 input_tokens: 32_050,
+                 total_tokens: 32_070,
+                 cache_read_tokens: 30_000,
+                 cache_write_tokens: unquote(written)
+               } = ReqLLM.Usage.normalize(usage)
+      end
+    end
+  end
+
   describe "max_message_length" do
     test "truncates eval results and errors fed back to the LLM" do
       call_count = :counters.new(1, [:atomics])
