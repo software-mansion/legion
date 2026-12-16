@@ -99,7 +99,7 @@ Serve the same agent to MCP clients. MCP support needs the optional
 
 ```elixir
 # mix.exs
-{:anubis_mcp, "~> 2.0"}
+{:anubis_mcp, "~> 2.2"}
 
 # lib/my_app/mcp.ex
 defmodule MyApp.MCP do

@@ -97,8 +97,9 @@ trace only shows up once its root is exported, and a turn called under
 another span still nests there.
 
 Each `repl` or `help` call to a `Legion.MCP.Server` is a `tools/call <tool>`
-server span keyed by the MCP session id; a `repl` span has the agent's eval
-under it.
+server span keyed by the MCP session id, or by the agent id for a client of
+MCP 2026-07-28 or later over HTTP, which has no session; a `repl` span has
+the agent's eval under it.
 
 ## Vendors
 

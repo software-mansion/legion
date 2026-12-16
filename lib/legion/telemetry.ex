@@ -79,10 +79,11 @@ defmodule Legion.Telemetry do
     `help` call, named by `mcp_tool`. A `repl` span wraps the
     `[:legion, :sandbox, :eval]` span of the same `agent_id`; a denied call
     has no eval span, and a `help` call runs no eval at all.
-    - Metadata: `%{agent: module, agent_id: String.t(), session_id: String.t(), mcp_tool: "repl" | "help", code: String.t()}`
+    - Metadata: `%{agent: module, agent_id: String.t(), session_id: String.t() | nil, mcp_tool: "repl" | "help", code: String.t()}`
       for `repl`. A `help` call carries `tool: String.t() | nil` (`nil` lists
       every tool) instead of `code`, and its `agent_id` is `nil` until the
-      session has an agent.
+      session has an agent. `session_id` is `nil` for a client of MCP
+      2026-07-28 or later over HTTP, which has no session.
     - Stop adds: `success`, `result` with the text the host's model was given
       when the call succeeded, and `error` with that text when the code failed
       or the call was rate limited.

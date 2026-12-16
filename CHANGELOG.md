@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Breaking
+
+- **MCP needs `anubis_mcp ~> 2.2`** - it serves clients of MCP 2026-07-28, which have no session. Their variables persist through an agent handle: the `repl` call that starts an anonymous agent names it, and the model passes it back as `agent`. Clients of earlier versions and stdio keep one agent per session as before
+
+### Other changes
+
+- [`Legion.MCP.Plug`](https://hexdocs.pm/legion/Legion.MCP.Plug.html) caps live sessions, event streams and anonymous agents, 10,000 of each per server by default (`:max_sessions`, `:max_streams`, `:max_anonymous_agents`), and per client when asked (the same with `_per_client`, and `:client_key`). One over a cap is refused with 503 or 429, an agent with a tool error. It also issues session ids itself and closes the event streams Anubis leaves open
+- Telemetry - `[:legion, :mcp, :call]` carries a `nil` `session_id` for a client of MCP 2026-07-28 or later over HTTP, which has no session; `Legion.OpenTelemetry` keys its calls by the agent id
 - `Legion.Telemetry.attach_default_logger/1` no longer crashes and detaches on an agent whose `model` is a `{provider, model, options}` tuple, and logs only its provider and model
 
 ## v0.7.0 - 2026-11-17

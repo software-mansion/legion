@@ -90,7 +90,7 @@ defmodule Legion.MixProject do
       {:lua, "~> 1.0"},
       {:postgrex, "~> 0.22"},
       # Legion.MCP.Server; Legion.MCP.Plug needs plug too
-      {:anubis_mcp, "~> 2.0", optional: true},
+      {:anubis_mcp, "~> 2.2", optional: true},
       {:plug, "~> 1.18", optional: true},
       {:opentelemetry_api, "~> 1.4", optional: true},
 
