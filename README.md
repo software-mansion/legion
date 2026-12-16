@@ -4,6 +4,10 @@
 
 # Legion
 
+[![Legion for Elixir](https://img.shields.io/badge/Elixir-4B275F?style=for-the-badge&logo=elixir&logoColor=white)](https://github.com/software-mansion/legion)
+[![Legion for Python](https://img.shields.io/badge/Python-6E7781?style=for-the-badge&logo=python&logoColor=white)](https://github.com/software-mansion-labs/legion-python)
+[![Legion for TypeScript](https://img.shields.io/badge/TypeScript-6E7781?style=for-the-badge&logo=typescript&logoColor=white)](https://github.com/software-mansion-labs/legion-typescript)
+
 [![CI](https://github.com/software-mansion/legion/actions/workflows/ci.yml/badge.svg)](https://github.com/software-mansion/legion/actions/workflows/ci.yml)
 [![License](https://img.shields.io/hexpm/l/legion.svg)](https://github.com/software-mansion/legion/blob/main/LICENSE)
 [![Version](https://img.shields.io/hexpm/v/legion.svg)](https://hex.pm/packages/legion)
@@ -23,6 +27,8 @@ You can run an agent two ways:
 Both share your tools, the Lua sandbox, persistence and rate limits.
 
 Legion isn't a coding agent - it won't edit your codebase. Use Claude Code or Codex for that.
+
+Not on Elixir? There's also [Legion for Python](https://github.com/software-mansion-labs/legion-python) and [Legion for TypeScript](https://github.com/software-mansion-labs/legion-typescript).
 
 ## Installation
 
