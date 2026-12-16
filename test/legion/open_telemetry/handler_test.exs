@@ -436,11 +436,11 @@ defmodule Legion.OpenTelemetry.HandlerTest do
       {:ok, pid} = Legion.start_link(MathAgent)
       turn = Task.async(fn -> Legion.call(pid, "hi") end)
 
-      assert_receive {:llm_waiting, agent}
+      assert_receive {:llm_waiting, llm_task}
       {span, _attributes, _config} = span_named(@agent_span)
 
       assert OpenTelemetry.detach() == :ok
-      send(agent, :go)
+      send(llm_task, :go)
       assert {:ok, "done"} = Task.await(turn)
 
       :ok = OpenTelemetry.attach(adapter: FakeOTelAdapter, content: :none)
@@ -448,6 +448,59 @@ defmodule Legion.OpenTelemetry.HandlerTest do
 
       assert_receive {:otel, :end_span, ^span, config}
       assert config[:content] == :attributes
+    end
+  end
+
+  describe "a cancelled turn" do
+    test "ends its agent span and every span it interrupted as cancelled" do
+      :ok = OpenTelemetry.attach(adapter: FakeOTelAdapter, iteration_spans: true)
+      reply_with([eval("while true do end")])
+
+      {:ok, pid} = Legion.start_link(MathAgent)
+      ref = make_ref()
+      turn = Task.async(fn -> Legion.call(pid, "hi", ref: ref) end)
+
+      {agent, _, _} = span_named(@agent_span)
+      {iteration, _, _} = span_named("iteration 0")
+      {tool, _, _} = span_named(@tool_span)
+
+      assert :ok = Legion.cancel(pid, ref)
+      assert {:cancel, :cancelled} = Task.await(turn)
+
+      for span <- [tool, iteration] do
+        assert_receive {:otel, :set_attributes, ^span, %{"error.type": "cancelled"}, _}
+        assert_receive {:otel, :set_status, ^span, :error, "cancelled", _}
+        assert_receive {:otel, :end_span, ^span, _}
+      end
+
+      attributes = stop_attributes(agent)
+      assert attributes[:"legion.status"] == "cancelled"
+      assert attributes[:"error.type"] == "cancelled"
+      assert_receive {:otel, :set_status, ^agent, :error, "cancelled", _}
+      assert_receive {:otel, :end_span, ^agent, _}
+    end
+
+    test "leaves the agent's next turn its own span in the same conversation" do
+      :ok = OpenTelemetry.attach(adapter: FakeOTelAdapter, conversation_traces: true)
+      block_first_request()
+
+      {:ok, pid} = Legion.start_link(MathAgent)
+      ref = make_ref()
+      turn = Task.async(fn -> Legion.call(pid, "hi", ref: ref) end)
+
+      assert_receive {:llm_waiting, _llm_task}
+      assert :ok = Legion.cancel(pid, ref)
+      assert {:cancel, :cancelled} = Task.await(turn)
+      assert {:ok, "done"} = Legion.call(pid, "again")
+
+      messages = flush()
+      names = started_span_names(messages)
+      assert Enum.count(names, &(&1 == "conversation Legion.Test.Support.MathAgent")) == 1
+      assert Enum.count(names, &(&1 == @agent_span)) == 2
+
+      started = for {:otel, :start_span, span, @agent_span, _, _} <- messages, do: span
+      ended = for {:otel, :end_span, span, _} <- messages, do: span
+      assert started -- ended == []
     end
   end
 

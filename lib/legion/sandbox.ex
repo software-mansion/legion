@@ -26,7 +26,8 @@ defmodule Legion.Sandbox do
   timeout, memory, and CPU limits regardless of language. Nothing above
   `c:execute/5` enforces them, so a custom sandbox should wrap its evaluation
   in `Legion.Sandbox.Runner.run/3` too - otherwise the `timeout_ms` and
-  `limits` it is handed have no effect.
+  `limits` it is handed have no effect, and `Legion.cancel/2` stops a turn
+  running its code only once the code returns.
 
   ## Bindings
 

@@ -18,7 +18,7 @@ defmodule Legion.Eval do
   sandbox-owned state threaded between evaluations (see `Legion.Sandbox`).
   """
 
-  alias Legion.{EvalGuard, Executor, Telemetry}
+  alias Legion.{Cancellation, EvalGuard, Executor, Telemetry}
   alias Legion.Sandbox.Runner
 
   @doc """
@@ -32,41 +32,51 @@ defmodule Legion.Eval do
   A guard refusal is reported as `{:error, "refused by <guard>: <reason>"}`.
   """
   def run(agent_module, code, config, bindings) do
-    Telemetry.span([:legion, :sandbox, :eval], %{agent: agent_module, code: code}, fn ->
-      tools =
-        Enum.uniq((agent_module.tools() -- Vault.get(:excluded_tools, [])) ++ [Legion.Tools.Help])
+    Telemetry.span(
+      [:legion, :sandbox, :eval],
+      %{agent: agent_module, code: code},
+      fn ->
+        tools =
+          Enum.uniq(
+            (agent_module.tools() -- Vault.get(:excluded_tools, [])) ++ [Legion.Tools.Help]
+          )
 
-      allowed = tools ++ Enum.flat_map(tools, &extra_allowed_modules/1)
+        allowed = tools ++ Enum.flat_map(tools, &extra_allowed_modules/1)
 
-      sandbox_limits = [
-        max_heap: config.sandbox_max_heap,
-        max_reductions: config.sandbox_max_reductions,
-        priority: config.sandbox_priority
-      ]
+        sandbox_limits = [
+          max_heap: config.sandbox_max_heap,
+          max_reductions: config.sandbox_max_reductions,
+          priority: config.sandbox_priority
+        ]
 
-      guard_context = %{agent: agent_module, agent_id: Vault.get(:agent_id), tools: tools}
+        guard_context = %{agent: agent_module, agent_id: Vault.get(:agent_id), tools: tools}
 
-      with :ok <- config.sandbox.check(code, allowed),
-           :allow <- EvalGuard.check(config.eval_guard, code, guard_context),
-           {:ok, {value, new_bindings}} <-
-             config.sandbox.execute(
-               code,
-               config.sandbox_timeout,
-               allowed,
-               bindings,
-               sandbox_limits
-             ),
-           :ok <- check_bindings_size(new_bindings, config) do
-        {{:ok, {value, new_bindings}}, %{success: true, result: value}}
-      else
-        {:deny, reason} ->
-          error = "refused by #{inspect(config.eval_guard)}: #{reason}"
-          {{:error, error}, %{success: false, error: error, error_kind: :guard_denied}}
+        review = fn -> EvalGuard.check(config.eval_guard, code, guard_context) end
 
-        {:error, error} ->
-          {{:error, error}, %{success: false, error: error, error_kind: Runner.error_kind(error)}}
-      end
-    end)
+        with :ok <- config.sandbox.check(code, allowed),
+             :allow <- Cancellation.before_start(review),
+             {:ok, {value, new_bindings}} <-
+               config.sandbox.execute(
+                 code,
+                 config.sandbox_timeout,
+                 allowed,
+                 bindings,
+                 sandbox_limits
+               ),
+             :ok <- check_bindings_size(new_bindings, config) do
+          {{:ok, {value, new_bindings}}, %{success: true, result: value}}
+        else
+          {:deny, reason} ->
+            error = "refused by #{inspect(config.eval_guard)}: #{reason}"
+            {{:error, error}, %{success: false, error: error, error_kind: :guard_denied}}
+
+          {:error, error} ->
+            {{:error, error},
+             %{success: false, error: error, error_kind: Runner.error_kind(error)}}
+        end
+      end,
+      %{success: false, error: "cancelled", error_kind: :cancelled}
+    )
   end
 
   @doc false

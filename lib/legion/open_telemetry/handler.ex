@@ -71,6 +71,17 @@ defmodule Legion.OpenTelemetry.Handler do
     end
   end
 
+  @doc false
+  # The frames `chat_attributes/0` reads, for a task that makes an LLM request
+  # for the turn. Their context tokens stay behind: they restore this
+  # process's context only.
+  def chat_frames do
+    for %{kind: kind} = frame <- stack(), kind in [:agent, :iteration], do: %{frame | token: nil}
+  end
+
+  @doc false
+  def adopt_chat_frames(frames), do: put_stack(frames)
+
   # A raising handler gets detached by `:telemetry`, so failures are logged
   # and swallowed instead.
   def handle_event(event, measurements, meta, config) do
@@ -146,7 +157,10 @@ defmodule Legion.OpenTelemetry.Handler do
 
   defp handle([:legion, :iteration, :stop], _measurements, meta, config) do
     with %{} = frame <- pop(:iteration) do
-      closing(frame, fn -> put_action(frame.span, meta[:action], config) end)
+      closing(frame, fn ->
+        put_action(frame.span, meta[:action], config)
+        put_cancelled(frame.span, meta[:status], config)
+      end)
     end
   end
 
@@ -167,6 +181,7 @@ defmodule Legion.OpenTelemetry.Handler do
   defp handle([:legion, :llm, :request, :stop], _measurements, meta, _config) do
     outcome =
       cond do
+        meta[:status] == :cancel -> {:error, "cancelled"}
         Map.has_key?(meta, :object) -> :ok
         Map.has_key?(meta, :usage) -> {:error, "invalid_object"}
         true -> {:error, "request_failed"}
@@ -457,6 +472,13 @@ defmodule Legion.OpenTelemetry.Handler do
 
   defp put_action(span, action, config),
     do: config[:tracer].set_attributes(span, %{"legion.action": action}, config)
+
+  defp put_cancelled(span, :cancel, config) when not is_nil(span) do
+    config[:tracer].set_attributes(span, %{"error.type": "cancelled"}, config)
+    config[:tracer].set_status(span, :error, "cancelled", config)
+  end
+
+  defp put_cancelled(_span, _status, _config), do: :ok
 
   # Marks `frame`'s span failed from an `:exception` event.
   defp fail(frame, meta, config) do

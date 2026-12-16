@@ -30,12 +30,18 @@ defmodule Legion.Telemetry do
       `status` (`:ok` or `:cancel`), `result` (the value returned, or the
       cancellation reason such as `:reached_max_iterations`), and `bindings`
       (the variable bindings carried out of the turn)
+    - A turn stopped by `Legion.cancel/2` stops with `status: :cancel` and
+      `result: :cancelled`, and emits no `:exception`. So do the iteration,
+      LLM request and evaluation it cut off: each emits `:stop` with
+      `status: :cancel`, an LLM request with `error: :cancelled`, an
+      evaluation with `success: false`, `error: "cancelled"` and
+      `error_kind: :cancelled`
 
   ## Iteration Events (spans)
 
   - `[:legion, :iteration, :start | :stop | :exception]`
     - Metadata includes: `agent`, `agent_id`, `iteration`
-    - Stop adds: `action`
+    - Stop adds: `action`, and `status: :cancel` when the turn was cancelled
 
   ## LLM Request Events (spans)
 
@@ -52,7 +58,8 @@ defmodule Legion.Telemetry do
   - `[:legion, :sandbox, :eval, :start | :stop | :exception]`
     - Metadata includes: `agent`, `agent_id`, `code`
     - Stop adds: `success` and `result`, or `error` and `error_kind`
-      (`:guard_denied`, `:timeout`, `:crash`, `:limit` or `:runtime`).
+      (`:guard_denied`, `:timeout`, `:crash`, `:limit`, `:runtime` or
+      `:cancelled`).
 
   ## Eval Guard Events
 
@@ -93,9 +100,10 @@ defmodule Legion.Telemetry do
   Attach it with `Legion.Telemetry.attach_default_logger/1`.
   """
 
+  require Legion.Cancellation, as: Cancellation
   require Logger
 
-  alias Legion.OpenTelemetry.Attributes
+  alias Legion.OpenTelemetry.{Attributes, Handler}
 
   @handler_id "legion-default-logger"
 
@@ -167,8 +175,10 @@ defmodule Legion.Telemetry do
 
   The function should return `{result, extra_stop_metadata}`.
   `agent_id` is automatically injected from the process dictionary.
+  When `Legion.cancel/2` cuts the function off, `:stop` carries
+  `cancelled_metadata` and `status: :cancel` instead.
   """
-  def span(event_prefix, metadata, fun) when is_function(fun, 0) do
+  def span(event_prefix, metadata, fun, cancelled_metadata \\ %{}) when is_function(fun, 0) do
     metadata = with_agent_id(metadata)
     start_time = System.monotonic_time()
 
@@ -197,6 +207,17 @@ defmodule Legion.Telemetry do
 
         reraise e, __STACKTRACE__
     catch
+      :throw, signal when Cancellation.signal?(signal) ->
+        duration = System.monotonic_time() - start_time
+
+        :telemetry.execute(
+          event_prefix ++ [:stop],
+          %{duration: duration},
+          metadata |> Map.merge(cancelled_metadata) |> Map.put(:status, :cancel)
+        )
+
+        throw(signal)
+
       kind, reason ->
         duration = System.monotonic_time() - start_time
 
@@ -252,6 +273,18 @@ defmodule Legion.Telemetry do
     end
   else
     def with_context(_ctx, fun), do: fun.()
+  end
+
+  @doc false
+  # What a task running part of a turn needs from the turn's process: the
+  # OpenTelemetry context, and the span frames that give its `chat` spans
+  # the agent's attributes.
+  def carry, do: {capture_context(), Handler.chat_frames()}
+
+  @doc false
+  def with_carried({ctx, frames}, fun) do
+    Handler.adopt_chat_frames(frames)
+    with_context(ctx, fun)
   end
 
   defp with_agent_id(metadata) do

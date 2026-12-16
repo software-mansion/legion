@@ -4,9 +4,9 @@ defmodule Legion.Test.Support.FakeOTelAdapter do
   registered with `register/1`. Spans are plain references, so nothing nests
   under them.
 
-  Adapter callbacks run in whichever process emits the telemetry event (the
-  agent process for LLM requests), so the test process registers itself under
-  a name instead of closing over `self()`.
+  Adapter callbacks run in whichever process emits the telemetry event (for
+  LLM requests, the task an agent starts for each one), so the test process
+  registers itself under a name instead of closing over `self()`.
   """
 
   @behaviour Legion.OpenTelemetry.Adapter

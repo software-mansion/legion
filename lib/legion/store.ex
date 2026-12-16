@@ -59,8 +59,13 @@ defmodule Legion.Store do
   timestamp in milliseconds for when Legion received the response, a
   `"message_index"`, the position in the conversation's `:messages` (which omit
   the system prompt) of the assistant message it produced, or `nil` when the
-  response had no usable object, and `"evals" => 1` when the request's action
-  ran code. Entries saved by Legion 0.5.0 have no `"message_index"`.
+  response had no usable object or a `Legion.cancel/2` dropped its message
+  before its code started, and `"evals" => 1` when the request's action asked
+  to run code, even code the eval guard refused or a cancel stopped before it
+  started, so `:max_evals` counts it. A request a cancel cut off has no
+  response: its entry holds an estimate of the input, marked
+  `"estimated" => true`. Entries saved by Legion 0.5.0 have no
+  `"message_index"`.
   Usage is saved with the turn's final snapshot, and with every step
   checkpoint under `:step` persistence.
   Tracking is enabled by default. Disable it globally before starting an agent:

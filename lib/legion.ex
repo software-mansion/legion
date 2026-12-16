@@ -160,14 +160,89 @@ defmodule Legion do
   @doc """
   Sends a message to a running agent and waits for the result.
 
+  An agent answers one request at a time, in the order they arrive; a request
+  sent while it is busy waits its turn.
+
+  The third argument is a timeout in milliseconds, or a keyword list:
+
+    - `:timeout` - how long to wait (default: `:infinity`)
+    - `:ref` - any term other than `nil` naming this request, so `cancel/2`
+      can stop it; `make_ref/0` gives one no other request has
+
   ## Examples
 
       {:ok, pid} = Legion.start_link(AssistantAgent)
       {:ok, answer} = Legion.call(pid, "What is the capital of France?")
-      {:ok, follow_up} = Legion.call(pid, "And its population?")
+      {:ok, follow_up} = Legion.call(pid, "And its population?", 30_000)
   """
-  def call(pid, message, timeout \\ :infinity) do
-    AgentServer.call(pid, message, timeout)
+  def call(pid, message, timeout_or_options \\ :infinity) do
+    AgentServer.call(pid, message, timeout_or_options)
+  end
+
+  @doc """
+  Cancels the request made with `call/3` under `ref`, whether it is running or
+  still waiting for the agent. Its caller gets `{:cancel, :cancelled}`, and the
+  agent keeps running and goes on with the requests after it.
+
+  A request still waiting is dropped and leaves no trace. A running one stops
+  at its next wait: an LLM request, the review of a `Legion.EvalGuard.LLM`
+  guard, or code running in `Legion.Sandbox.Runner`, as it does in the bundled
+  sandboxes. That wait is cut off at once. The work between waits, such as
+  store saves and the rate limit check, runs to completion; a custom sandbox
+  that does not use `Runner` is cancelled only once its code returns. A turn
+  that `resume/2` or `recover/2` finishes has no request to cancel and runs to
+  completion too.
+
+  The sub-agents the turn started stop with it unless `:binding_scope` is
+  `:conversation`. The conversation keeps its prompt and the steps the turn
+  finished. If the cancel stopped code that had started running, the
+  message with that code stays, followed by a note telling the model the
+  code was stopped and what it already did stands; otherwise, the eval
+  guard's review included, a note tells it the request was cancelled. What
+  code already did, a tool's write say, is not undone.
+
+  The usage of the agent's own LLM requests already answered counts; the
+  sub-agents the cancel stops lose the usage of their unfinished turns,
+  except what a `:step` store already saved. The request cut off reports
+  none, though the provider may bill its input, so the turn records an
+  estimate of it: an entry with `"estimated" => true`, `"message_index" => nil`,
+  and the input at four bytes a token as `"input_tokens"` and
+  `"total_tokens"`. It counts toward a `Legion.RateLimiter` `:max_tokens` cap.
+
+  Waits up to `timeout` milliseconds, or `:infinity`, for the agent to
+  answer. A busy agent answers at its turn's next wait, so one saving to a
+  slow store can take a while. On timeout, or when the agent's node cannot
+  be reached, the caller exits, as with `GenServer.call/3`; after a timeout
+  the cancel can still take effect later.
+
+  Returns `:ok`, or `{:error, :not_found}` when the agent has no request
+  under `ref`: one that already finished, or one sent from another process
+  that has not reached the agent yet. An agent that is not alive, or stops
+  before it answers, has nothing to cancel and returns `{:error, :not_found}`
+  too. Every request with that `ref` is cancelled.
+
+  ## Examples
+
+  A LiveView with a stop button:
+
+      def handle_event("ask", %{"question" => question}, socket) do
+        %{agent: agent} = socket.assigns
+        ref = make_ref()
+        socket = start_async(socket, :reply, fn -> Legion.call(agent, question, ref: ref) end)
+        {:noreply, assign(socket, :reply_ref, ref)}
+      end
+
+      def handle_event("stop", _params, socket) do
+        Legion.cancel(socket.assigns.agent, socket.assigns.reply_ref)
+        {:noreply, socket}
+      end
+
+      def handle_async(:reply, {:ok, {:cancel, :cancelled}}, socket) do
+        {:noreply, put_flash(socket, :info, "Stopped")}
+      end
+  """
+  def cancel(pid, ref, timeout \\ 5_000) when not is_nil(ref) do
+    AgentServer.cancel(pid, ref, timeout)
   end
 
   @doc """

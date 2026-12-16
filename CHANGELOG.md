@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [`Legion.cancel/2`](https://hexdocs.pm/legion/Legion.html#cancel/2) cancels a request made with `Legion.call(pid, message, ref: ref)`, running or still waiting for the agent; its caller gets `{:cancel, :cancelled}` and the agent goes on with the next request. A running turn stops at its next wait: an LLM request, a `Legion.EvalGuard.LLM` review, or code running in `Legion.Sandbox.Runner`. It keeps its prompt and the steps it finished, and the message whose code it stopped once that code had started running, followed by an `:error` message telling the model what the cancel left behind; the sub-agents it started stop unless `:binding_scope` is `:conversation`. Store saves, the rate limit check, and turns that `Legion.resume/2` or `Legion.recover/2` finish run to completion, and a custom sandbox that does not use `Runner` is cancelled only once its code returns. `Legion.cancel/3` waits 5 seconds by default for the agent to answer, exits on timeout or when the agent's node cannot be reached, and returns `{:error, :not_found}` for an agent that is not alive. [`Legion.call/3`](https://hexdocs.pm/legion/Legion.html#call/3) still takes a timeout as its third argument, or `timeout:` and `ref:` options
+- An LLM request a cancel cuts off is recorded as a usage entry with `"estimated" => true`, `"message_index" => nil`, and an estimate of its input at four bytes a token as `"input_tokens"` and `"total_tokens"`, so it counts toward `:max_tokens`. An answered request whose code a cancel stopped before it started keeps its usage with `"message_index" => nil` and `"evals" => 1`, so `:max_evals` counts it, as it counts code the eval guard refused
+- Agents make each LLM request from a task they can cut off, so an LLM stub's `self()` is no longer the agent's pid
+- A call with `ref:` or a `Legion.cancel/2` crashes an agent on a node running an earlier Legion; drain agents or restart the whole cluster when upgrading
 - `Legion.Telemetry.attach_default_logger/1` no longer crashes and detaches on an agent whose `model` is a `{provider, model, options}` tuple, and logs only its provider and model
 
 ## v0.7.0 - 2026-11-17

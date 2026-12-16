@@ -3,7 +3,9 @@ defmodule Legion.AgentServer do
   GenServer that maintains conversation history for a long-lived agent.
 
   Holds the message history across multiple turns. Each `call` or `cast`
-  appends the user message and runs `Executor` to completion (blocking).
+  appends the user message and runs `Executor` to completion (blocking),
+  unless `Legion.cancel/2` cuts it off while it waits on an LLM request or
+  an evaluation.
 
   When Legion starts an agent in resume or recovery mode, the server restores
   the persisted conversation and executor checkpoint, then continues it during
@@ -12,6 +14,7 @@ defmodule Legion.AgentServer do
 
   use GenServer
 
+  require Legion.Cancellation, as: Cancellation
   require Logger
 
   alias Legion.{Eval, Executor, Store, Telemetry}
@@ -118,9 +121,23 @@ defmodule Legion.AgentServer do
 
   defp check_store!(_rate_limit, _store, _track_usage), do: :ok
 
-  def call(agent, message, timeout \\ :infinity) do
-    GenServer.call(agent, with_otel_context({:message, message}), timeout)
+  def call(agent, message, timeout_or_options \\ :infinity)
+
+  def call(agent, message, options) when is_list(options) do
+    options = Keyword.validate!(options, [:ref, timeout: :infinity])
+    GenServer.call(agent, message_request(message, options[:ref]), options[:timeout])
   end
+
+  def call(agent, message, timeout), do: call(agent, message, timeout: timeout)
+
+  @doc false
+  def cancel(agent, ref, timeout) when not is_nil(ref),
+    do: Cancellation.request(agent, ref, timeout)
+
+  # Only a call made with a `ref` takes the shape agents on nodes running an
+  # earlier Legion do not accept.
+  defp message_request(message, nil), do: with_otel_context({:message, message})
+  defp message_request(message, ref), do: {:message, message, Telemetry.capture_context(), ref}
 
   def cast(agent, message) do
     GenServer.cast(agent, with_otel_context({:message, message}))
@@ -297,7 +314,7 @@ defmodule Legion.AgentServer do
   @impl true
   def handle_continue(%{start_mode: :resume, executor_state: executor_state}, state) do
     if unfinished_turn?(%{messages: state.messages, executor_state: executor_state}) do
-      {_reply, state} = do_run(state, executor_state)
+      {_reply, state} = cancellable(nil, nil, fn -> do_run(state, executor_state) end)
       {:noreply, reset_idle(state)}
     else
       {:noreply, reset_idle(state)}
@@ -306,7 +323,7 @@ defmodule Legion.AgentServer do
 
   @impl true
   def handle_continue(%{start_mode: :recover, executor_state: executor_state}, state) do
-    {_reply, state} = do_run(state, executor_state)
+    {_reply, state} = cancellable(nil, nil, fn -> do_run(state, executor_state) end)
     {:stop, :normal, state}
   end
 
@@ -342,13 +359,17 @@ defmodule Legion.AgentServer do
   end
 
   @impl true
-  def handle_call({:message, message, ctx}, _from, state) do
-    {reply, state} = Telemetry.with_context(ctx, fn -> handle_message(message, state) end)
+  def handle_call({:message, message, ctx, ref}, _from, state) do
+    {reply, state} = cancellable(ctx, ref, fn -> handle_message(message, state) end)
     {:reply, reply, reset_idle(state)}
   end
 
+  def handle_call({:message, message, ctx}, from, state) do
+    handle_call({:message, message, ctx, nil}, from, state)
+  end
+
   def handle_call({:message, message}, from, state) do
-    handle_call({:message, message, nil}, from, state)
+    handle_call({:message, message, nil, nil}, from, state)
   end
 
   # A call waits while the agent is busy. One whose caller gave up and died
@@ -359,7 +380,7 @@ defmodule Legion.AgentServer do
     if node(caller) == node() and not Process.alive?(caller) do
       {:noreply, reset_idle(state)}
     else
-      {reply, state} = Telemetry.with_context(ctx, fn -> handle_eval(code, opts, state) end)
+      {reply, state} = cancellable(ctx, nil, fn -> handle_eval(code, opts, state) end)
       {:reply, reply, reset_idle(state)}
     end
   end
@@ -368,9 +389,13 @@ defmodule Legion.AgentServer do
     handle_call({:eval, code, opts, nil}, from, state)
   end
 
+  def handle_call(request, _from, state) when Cancellation.request?(request) do
+    {:reply, Cancellation.answer(request, cancel_handler(nil)), state}
+  end
+
   @impl true
   def handle_cast({:message, message, ctx}, state) do
-    {_reply, state} = Telemetry.with_context(ctx, fn -> handle_message(message, state) end)
+    {_reply, state} = cancellable(ctx, nil, fn -> handle_message(message, state) end)
     {:noreply, reset_idle(state)}
   end
 
@@ -384,6 +409,38 @@ defmodule Legion.AgentServer do
     do: {:stop, :normal, state}
 
   def handle_info(_message, state), do: {:noreply, state}
+
+  # Runs a request under its caller's OpenTelemetry context, answering the
+  # cancels its waits see: one under `ref` stops it, one under another ref
+  # drops the calls still waiting under it.
+  defp cancellable(ctx, ref, fun),
+    do: Telemetry.with_context(ctx, fn -> Cancellation.listen(cancel_handler(ref), fun) end)
+
+  defp cancel_handler(running) do
+    fn ref ->
+      waiting? = cancel_waiting(ref, false)
+
+      cond do
+        not is_nil(running) and ref == running -> :cancel
+        waiting? -> :ok
+        true -> {:error, :not_found}
+      end
+    end
+  end
+
+  # Answers every call under `ref` still waiting in the mailbox. A call waits
+  # there as GenServer's `{:"$gen_call", from, request}` message until the
+  # agent is free, so this depends on that shape; only a call made with `ref:`
+  # sends the 4-tuple request matched here.
+  defp cancel_waiting(ref, found?) do
+    receive do
+      {:"$gen_call", from, {:message, _message, _ctx, ^ref}} ->
+        GenServer.reply(from, {:cancel, :cancelled})
+        cancel_waiting(ref, true)
+    after
+      0 -> found?
+    end
+  end
 
   # A tagged timer rather than a GenServer timeout: that one is reset by any
   # message, not only calls, and fired by a plain `:timeout` from anyone.

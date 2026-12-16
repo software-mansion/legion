@@ -56,6 +56,7 @@ defmodule Legion.EvalGuard do
   reader who can.
   """
 
+  require Legion.Cancellation, as: Cancellation
   require Logger
 
   alias Legion.Telemetry
@@ -93,6 +94,7 @@ defmodule Legion.EvalGuard do
   rescue
     exception -> broken(guard, "the guard raised #{Exception.message(exception)}")
   catch
+    :throw, signal when Cancellation.signal?(signal) -> throw(signal)
     :throw, value -> broken(guard, "the guard threw #{inspect(value)}")
     :exit, reason -> broken(guard, "the guard exited with #{inspect(reason)}")
   end

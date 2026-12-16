@@ -62,7 +62,9 @@ defmodule Legion.AgentServerTest do
   alias Legion.RateLimiter.ExceededError
   alias Legion.RateLimiter.Policy
   alias Legion.RateLimiter.Rule
+  alias Legion.Sandbox.Lua, as: LuaSandbox
   alias Legion.Store.Payload
+  alias Legion.Test.Support.HangingTool
   alias Legion.Test.Support.MathAgent
   alias ReqLLM.Message.ContentPart
 
@@ -138,6 +140,141 @@ defmodule Legion.AgentServerTest do
     def tools, do: [Legion.Tools.AgentTool]
     def tool_config(Legion.Tools.AgentTool), do: [agents: [ChildAgent]]
     def tool_config(_tool), do: []
+  end
+
+  defmodule HangingAgent do
+    @moduledoc "Agent whose tool never returns."
+    use Legion.Agent
+
+    def tools, do: [HangingTool]
+  end
+
+  defmodule ReviewGuard do
+    @moduledoc "Eval guard that asks a model."
+    use Legion.EvalGuard.LLM, policy: "Allow everything."
+  end
+
+  defmodule ReviewedAgent do
+    @moduledoc "Agent whose code a model reviews before it runs."
+    use Legion.Agent
+
+    def config, do: %{eval_guard: ReviewGuard}
+  end
+
+  defmodule SwallowingGuard do
+    @moduledoc "Eval guard that allows the code whatever its model review raises, throws or exits with."
+    @behaviour Legion.EvalGuard
+
+    @impl true
+    def check(code, context) do
+      ReviewGuard.check(code, context)
+    catch
+      _kind, _reason -> :allow
+    end
+  end
+
+  defmodule SwallowingDenyingGuard do
+    @moduledoc "Eval guard that denies the code whatever its model review raises, throws or exits with."
+    @behaviour Legion.EvalGuard
+
+    @impl true
+    def check(code, context) do
+      ReviewGuard.check(code, context)
+    catch
+      _kind, _reason -> {:deny, "the review failed"}
+    end
+  end
+
+  defmodule SwallowingRetryingGuard do
+    @moduledoc "Eval guard that asks its model again whatever the first review raises, throws or exits with."
+    @behaviour Legion.EvalGuard
+
+    @impl true
+    def check(code, context) do
+      ReviewGuard.check(code, context)
+    catch
+      _kind, _reason -> ReviewGuard.check(code, context)
+    end
+  end
+
+  defmodule WaitingGuard do
+    @moduledoc "Eval guard that reviews until the test sends `:go`, as a host's own guard would."
+    @behaviour Legion.EvalGuard
+
+    @impl true
+    def check(_code, _context) do
+      send(Vault.get(:test_pid), {:guard_waiting, self()})
+
+      receive do
+        :go -> :allow
+      end
+    end
+  end
+
+  defmodule InlineSandbox do
+    @moduledoc "Sandbox that runs nothing in `Legion.Sandbox.Runner` and tells the test what it ran."
+    @behaviour Legion.Sandbox
+
+    @impl true
+    def check(_code, _tools), do: :ok
+
+    @impl true
+    def execute(code, _timeout, _tools, bindings, _limits) do
+      send(Vault.get(:test_pid), {:inline_ran, code})
+      {:ok, {:ran, bindings}}
+    end
+
+    @impl true
+    def binding_names(_bindings), do: []
+
+    @impl true
+    defdelegate prompt_info(), to: LuaSandbox
+  end
+
+  defmodule SwallowingSandbox do
+    @moduledoc "Lua sandbox that turns whatever its run raises, throws or exits with into an error."
+    @behaviour Legion.Sandbox
+
+    @impl true
+    def execute(code, timeout, tools, bindings, limits) do
+      LuaSandbox.execute(code, timeout, tools, bindings, limits)
+    catch
+      _kind, _reason -> {:error, "the run failed"}
+    end
+
+    @impl true
+    defdelegate check(code, tools), to: LuaSandbox
+    @impl true
+    defdelegate binding_names(bindings), to: LuaSandbox
+    @impl true
+    defdelegate prompt_info(), to: LuaSandbox
+  end
+
+  defmodule RetryingSandbox do
+    @moduledoc "Lua sandbox that runs the code again whatever the first run raises, throws or exits with."
+    @behaviour Legion.Sandbox
+
+    @impl true
+    def execute(code, timeout, tools, bindings, limits) do
+      LuaSandbox.execute(code, timeout, tools, bindings, limits)
+    catch
+      _kind, _reason -> LuaSandbox.execute(code, timeout, tools, bindings, limits)
+    end
+
+    @impl true
+    defdelegate check(code, tools), to: LuaSandbox
+    @impl true
+    defdelegate binding_names(bindings), to: LuaSandbox
+    @impl true
+    defdelegate prompt_info(), to: LuaSandbox
+  end
+
+  defmodule SwallowingAgent do
+    @moduledoc "Agent whose eval guard swallows everything, a cancel included."
+    use Legion.Agent
+
+    def tools, do: [HangingTool]
+    def config, do: %{eval_guard: SwallowingGuard}
   end
 
   defmodule CustomPromptAgent do
@@ -307,6 +444,39 @@ defmodule Legion.AgentServerTest do
     end
   end
 
+  # Answers each LLM request with the next response, after telling the test
+  # it started; a `:block` entry waits until the request is cancelled.
+  defp script_llm(responses) do
+    test_pid = self()
+    {:ok, script} = Agent.start_link(fn -> responses end)
+
+    stub(ReqLLM, :generate_object, fn _model, messages, _schema, _opts ->
+      send(test_pid, {:llm_request, self(), messages})
+      script |> Agent.get_and_update(fn [next | rest] -> {next, rest} end) |> scripted()
+    end)
+  end
+
+  defp scripted(:block), do: Process.sleep(:infinity)
+  defp scripted(response), do: response
+
+  defp async_call(pid, message, ref) do
+    Task.async(fn -> Legion.call(pid, message, ref: ref) end)
+  end
+
+  # Holds each LLM request until the test sends `:finish` to the process
+  # making it.
+  defp hold_llm(result) do
+    test_pid = self()
+
+    stub(ReqLLM, :generate_object, fn _model, _messages, _schema, _opts ->
+      send(test_pid, {:turn_started, self()})
+
+      receive do
+        :finish -> llm_response(result)
+      end
+    end)
+  end
+
   describe "get_messages/1" do
     test "returns conversation history from a running agent" do
       stub(ReqLLM, :generate_object, fn _model, _messages, _schema, _opts ->
@@ -365,6 +535,21 @@ defmodule Legion.AgentServerTest do
 
       assert_received {[:legion, :agent, :stopped], ^ref, _measurements,
                        %{agent: ConfiguredAgent}}
+    end
+
+    test "a stop lets the running request finish and answer" do
+      hold_llm("Paris")
+      pid = start_agent(MathAgent)
+
+      call = Task.async(fn -> Legion.call(pid, "What is the capital of France?") end)
+      assert_receive {:turn_started, llm_task}
+
+      stop = Task.async(fn -> GenServer.stop(pid) end)
+      refute Task.yield(stop, 50)
+
+      send(llm_task, :finish)
+      assert :ok = Task.await(stop)
+      assert {:ok, "Paris"} = Task.await(call)
     end
   end
 
@@ -488,14 +673,431 @@ defmodule Legion.AgentServerTest do
 
       pid = start_agent(MathAgent)
       assert :ok = Legion.cast(pid, "What is the capital of France?")
-      assert_receive {:turn_started, ^pid}
-      send(pid, :finish)
+      assert_receive {:turn_started, llm_task}
+      assert llm_task != pid
+      send(llm_task, :finish)
 
       assert [
                %{role: "system"},
                %{role: "user", content: "What is the capital of France?"},
                %{role: "assistant"} | _
              ] = Legion.get_messages(pid)
+    end
+  end
+
+  describe "cancel/2" do
+    setup do
+      start_supervised!(%{id: MemoryStore, start: {MemoryStore, :start_link, []}})
+      :ok
+    end
+
+    test "stops a running call, which returns {:cancel, :cancelled}, and keeps the agent",
+         %{agent_id: agent_id} do
+      script_llm([:block, llm_response("second")])
+      pid = start_agent(MathAgent, store: MemoryStore, agent_id: agent_id)
+      ref = make_ref()
+
+      task = async_call(pid, "first", ref)
+      assert_receive {:llm_request, request, _messages}, 1_000
+      request_ref = Process.monitor(request)
+
+      assert :ok = Legion.cancel(pid, ref)
+      assert {:cancel, :cancelled} = Task.await(task)
+      assert_receive {:DOWN, ^request_ref, :process, ^request, :killed}, 1_000
+      assert Process.alive?(pid)
+
+      assert [
+               %{role: "system"},
+               %{type: :user, content: "first"},
+               %{type: :error, content: "This request was cancelled" <> _}
+             ] = Legion.get_messages(pid)
+
+      assert MemoryStore.statuses(agent_id) == [:running, :idle]
+      assert {:ok, %{executor_state: :nonexistent} = saved} = MemoryStore.load(agent_id)
+      refute AgentServer.unfinished_turn?(saved)
+
+      assert {:ok, "second"} = Legion.call(pid, "second")
+      assert {:error, :not_found} = Legion.cancel(pid, ref)
+    end
+
+    test "counts an estimate of the input of the LLM request it cut off", %{agent_id: agent_id} do
+      script_llm([:block])
+      pid = start_agent(MathAgent, store: MemoryStore, agent_id: agent_id)
+      ref = make_ref()
+
+      task = async_call(pid, String.duplicate("a", 4_000), ref)
+      assert_receive {:llm_request, _request, messages}, 1_000
+      assert :ok = Legion.cancel(pid, ref)
+      assert {:cancel, :cancelled} = Task.await(task)
+
+      assert {:ok, %Payload{usage: [entry]}} = MemoryStore.get(agent_id)
+
+      assert %{
+               "estimated" => true,
+               "message_index" => nil,
+               "input_tokens" => tokens,
+               "total_tokens" => tokens,
+               "at" => at
+             } = entry
+
+      assert is_integer(at)
+      bytes = Enum.sum_by(messages, &byte_size(&1.content))
+      assert tokens == div(bytes + 3, 4)
+    end
+
+    test "keeps the steps a cancelled turn finished, with their usage", %{agent_id: agent_id} do
+      script_llm([llm_eval_continue_response("return 1 + 1", 7), :block])
+      pid = start_agent(MathAgent, store: MemoryStore, agent_id: agent_id)
+      ref = make_ref()
+
+      task = async_call(pid, "compute", ref)
+      assert_receive {:llm_request, _request, _messages}, 1_000
+      assert_receive {:llm_request, _request, _messages}, 1_000
+
+      assert :ok = Legion.cancel(pid, ref)
+      assert {:cancel, :cancelled} = Task.await(task)
+
+      assert {:ok, %Payload{status: :idle, usage: usage, conversation_state: state}} =
+               MemoryStore.get(agent_id)
+
+      assert Enum.map(state.messages, & &1.type) == [:user, :assistant, :eval_result, :error]
+
+      assert [
+               %{"turn_usage" => 7, "evals" => 1, "message_index" => 1},
+               %{"estimated" => true, "message_index" => nil}
+             ] = usage
+    end
+
+    test "under a :step store, the cancel's save comes after every save of the turn",
+         %{agent_id: agent_id} do
+      script_llm([llm_eval_continue_response("return 1 + 1"), :block])
+      pid = start_agent(MathAgent, store: StepMemoryStore, agent_id: agent_id)
+      ref = make_ref()
+
+      task = async_call(pid, "compute", ref)
+      assert_receive {:llm_request, _request, _messages}, 1_000
+      assert_receive {:llm_request, _request, _messages}, 1_000
+
+      assert :ok = Legion.cancel(pid, ref)
+      assert {:cancel, :cancelled} = Task.await(task)
+
+      assert %Payload{
+               status: :idle,
+               conversation_state: %{messages: messages, executor_state: :nonexistent}
+             } = agent_id |> MemoryStore.writes() |> List.last()
+
+      assert Enum.map(messages, & &1.type) == [:user, :assistant, :eval_result, :error]
+    end
+
+    test "kills the code the turn was running, and keeps that code and its usage for the model",
+         %{agent_id: agent_id} do
+      script_llm([llm_eval_continue_response("HangingTool.hang()", 5)])
+
+      pid =
+        start_agent(HangingAgent,
+          store: MemoryStore,
+          agent_id: agent_id,
+          vault: [test_pid: self()]
+        )
+
+      ref = make_ref()
+
+      task = async_call(pid, "hang", ref)
+      assert_receive {:tool_process, eval}, 1_000
+      eval_ref = Process.monitor(eval)
+
+      assert :ok = Legion.cancel(pid, ref)
+      assert {:cancel, :cancelled} = Task.await(task)
+      assert_receive {:DOWN, ^eval_ref, :process, ^eval, :killed}, 1_000
+
+      assert {:ok, %Payload{usage: usage, conversation_state: state}} = MemoryStore.get(agent_id)
+
+      assert [
+               %{type: :user},
+               %{type: :assistant, content: code_step},
+               %{type: :error, content: "The code above was stopped before it finished" <> _}
+             ] = state.messages
+
+      assert code_step =~ "HangingTool.hang()"
+      assert [%{"turn_usage" => 5, "evals" => 1, "message_index" => 1}] = usage
+    end
+
+    for {outcome, guard, sandbox} <- [
+          {"allows the code", SwallowingGuard, LuaSandbox},
+          {"allows the code, on a sandbox without Runner", SwallowingGuard, InlineSandbox},
+          {"denies the code", SwallowingDenyingGuard, LuaSandbox},
+          {"asks its model again", SwallowingRetryingGuard, LuaSandbox}
+        ] do
+      test "holds when the eval guard swallows it and #{outcome}: the code never starts" do
+        test_pid = self()
+
+        handler =
+          :telemetry_test.attach_event_handlers(self(), [[:legion, :sandbox, :eval, :stop]])
+
+        on_exit(fn -> :telemetry.detach(handler) end)
+
+        stub(ReqLLM, :generate_object, fn _model, _messages, schema, _opts ->
+          if Map.has_key?(schema["properties"], "verdict") do
+            send(test_pid, {:guard_request, self()})
+            Process.sleep(:infinity)
+          else
+            send(test_pid, :llm_request)
+            llm_eval_continue_response("HangingTool.hang()")
+          end
+        end)
+
+        pid =
+          start_agent(SwallowingAgent,
+            vault: [test_pid: self()],
+            eval_guard: unquote(guard),
+            sandbox: unquote(sandbox)
+          )
+
+        ref = make_ref()
+
+        task = async_call(pid, "hang", ref)
+        assert_receive {:guard_request, _request}, 1_000
+        assert_received :llm_request
+
+        assert :ok = Legion.cancel(pid, ref)
+        assert {:cancel, :cancelled} = Task.await(task, 1_000)
+        refute_received {:tool_process, _eval}
+        refute_received {:inline_ran, _code}
+        refute_received :llm_request
+        refute_received {:guard_request, _request}
+
+        assert_received {[:legion, :sandbox, :eval, :stop], ^handler, _measurements,
+                         %{status: :cancel, error_kind: :cancelled}}
+
+        assert [_system, _user, %{type: :error, content: "This request was cancelled" <> _}] =
+                 Legion.get_messages(pid)
+      end
+    end
+
+    test "a cancel sent while a host's own eval guard reviews stops the step before the code starts" do
+      script_llm([llm_eval_continue_response("HangingTool.hang()")])
+      pid = start_agent(HangingAgent, vault: [test_pid: self()], eval_guard: WaitingGuard)
+      ref = make_ref()
+
+      task = async_call(pid, "hang", ref)
+      assert_receive {:guard_waiting, guard}, 1_000
+      cancel = Task.async(fn -> Legion.cancel(pid, ref) end)
+      wait_until(fn -> Process.info(pid, :message_queue_len) == {:message_queue_len, 1} end)
+      send(guard, :go)
+
+      assert :ok = Task.await(cancel)
+      assert {:cancel, :cancelled} = Task.await(task)
+      refute_received {:tool_process, _eval}
+
+      assert [_system, _user, %{type: :error, content: "This request was cancelled" <> _}] =
+               Legion.get_messages(pid)
+    end
+
+    for {outcome, sandbox} <- [
+          {"turns it into an error", SwallowingSandbox},
+          {"runs the code again", RetryingSandbox}
+        ] do
+      test "holds when the sandbox swallows it once the code started and #{outcome}" do
+        script_llm([llm_eval_continue_response("HangingTool.hang()")])
+        pid = start_agent(HangingAgent, vault: [test_pid: self()], sandbox: unquote(sandbox))
+        ref = make_ref()
+
+        task = async_call(pid, "hang", ref)
+        assert_receive {:tool_process, _eval}, 1_000
+
+        assert :ok = Legion.cancel(pid, ref)
+        assert {:cancel, :cancelled} = Task.await(task, 1_000)
+        refute_received {:tool_process, _eval}
+
+        assert [
+                 _system,
+                 _user,
+                 %{type: :assistant},
+                 %{type: :error, content: "The code above was stopped" <> _}
+               ] = Legion.get_messages(pid)
+      end
+    end
+
+    test "waits up to its timeout for the agent, and finds nothing to cancel on one that is gone" do
+      pid = start_agent(MathAgent)
+      ref = make_ref()
+
+      :ok = :sys.suspend(pid)
+      assert {:timeout, {GenServer, :call, _args}} = catch_exit(Legion.cancel(pid, ref, 50))
+
+      cancel = Task.async(fn -> Legion.cancel(pid, ref, :infinity) end)
+      wait_until(fn -> Process.info(pid, :message_queue_len) == {:message_queue_len, 2} end)
+      Process.unlink(pid)
+      Process.exit(pid, :kill)
+      assert {:error, :not_found} = Task.await(cancel)
+
+      assert {:error, :not_found} = Legion.cancel(pid, ref)
+    end
+
+    test "stops the LLM eval guard's request, which does not count as a broken guard, and drops the step",
+         %{agent_id: agent_id} do
+      test_pid = self()
+      handler = :telemetry_test.attach_event_handlers(self(), [[:legion, :eval_guard, :denied]])
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      stub(ReqLLM, :generate_object, fn _model, _messages, schema, _opts ->
+        if Map.has_key?(schema["properties"], "verdict") do
+          send(test_pid, {:guard_request, self()})
+          Process.sleep(:infinity)
+        else
+          llm_eval_continue_response("return 1")
+        end
+      end)
+
+      pid = start_agent(ReviewedAgent, store: MemoryStore, agent_id: agent_id)
+      ref = make_ref()
+
+      task = async_call(pid, "compute", ref)
+      assert_receive {:guard_request, request}, 1_000
+      request_ref = Process.monitor(request)
+
+      assert :ok = Legion.cancel(pid, ref)
+      assert {:cancel, :cancelled} = Task.await(task)
+      assert_receive {:DOWN, ^request_ref, :process, ^request, :killed}, 1_000
+      refute_received {[:legion, :eval_guard, :denied], ^handler, _, _}
+
+      assert {:ok, %Payload{usage: usage, conversation_state: state}} = MemoryStore.get(agent_id)
+
+      assert [%{type: :user}, %{type: :error, content: "This request was cancelled" <> _}] =
+               state.messages
+
+      assert [%{"evals" => 1, "message_index" => nil}] = usage
+    end
+
+    test "stops the sub-agents the turn started" do
+      test_pid = self()
+
+      stub(ReqLLM, :generate_object, fn _model, messages, _schema, _opts ->
+        cond do
+          Enum.any?(messages, &(&1[:content] == "draft")) ->
+            send(test_pid, {:sub_agent_turn, Vault.get(:agent_id)})
+            Process.sleep(:infinity)
+
+          Enum.any?(messages, &(&1[:role] == "assistant")) ->
+            send(test_pid, :parent_waiting)
+            Process.sleep(:infinity)
+
+          true ->
+            llm_eval_continue_response(
+              ~s|AgentTool.cast(AgentTool.start_link(ChildAgent)[2], "draft")|
+            )
+        end
+      end)
+
+      pid = start_agent(DelegatingAgent)
+      ref = make_ref()
+
+      task = async_call(pid, "delegate", ref)
+      assert_receive {:sub_agent_turn, agent_id}, 1_000
+      assert_receive :parent_waiting, 1_000
+      {:ok, sub_agent} = Legion.lookup(agent_id)
+      sub_agent_ref = Process.monitor(sub_agent)
+
+      assert :ok = Legion.cancel(pid, ref)
+      assert {:cancel, :cancelled} = Task.await(task)
+      assert_receive {:DOWN, ^sub_agent_ref, :process, ^sub_agent, :shutdown}, 1_000
+    end
+
+    test "emits :stop with status :cancel for the turn and the request it cut off, and no exception",
+         %{agent_id: agent_id} do
+      events =
+        for prefix <- [[:legion, :agent, :message], [:legion, :llm, :request]],
+            suffix <- [:stop, :exception],
+            do: prefix ++ [suffix]
+
+      handler = :telemetry_test.attach_event_handlers(self(), events)
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      script_llm([:block])
+      pid = start_agent(MathAgent, store: MemoryStore, agent_id: agent_id)
+      ref = make_ref()
+
+      task = async_call(pid, "first", ref)
+      assert_receive {:llm_request, _request, _messages}, 1_000
+      assert :ok = Legion.cancel(pid, ref)
+      assert {:cancel, :cancelled} = Task.await(task)
+
+      assert_receive {[:legion, :llm, :request, :stop], ^handler, _measurements,
+                      %{agent_id: ^agent_id, status: :cancel, error: :cancelled}}
+
+      assert_receive {[:legion, :agent, :message, :stop], ^handler, %{duration: duration},
+                      %{
+                        agent_id: ^agent_id,
+                        message: "first",
+                        status: :cancel,
+                        result: :cancelled,
+                        iterations: 0
+                      }}
+
+      assert is_integer(duration)
+
+      for event <- [
+            [:legion, :agent, :message, :exception],
+            [:legion, :llm, :request, :exception]
+          ] do
+        refute_received {^event, ^handler, _, %{agent_id: ^agent_id}}
+      end
+    end
+
+    test "drops a waiting call and leaves the running one and the rest alone" do
+      script_llm([:block, llm_response("third")])
+      pid = start_agent(MathAgent)
+      [first_ref, second_ref, third_ref] = for _ <- 1..3, do: make_ref()
+
+      first = async_call(pid, "first", first_ref)
+      assert_receive {:llm_request, _request, _messages}, 1_000
+      second = async_call(pid, "second", second_ref)
+      third = async_call(pid, "third", third_ref)
+      wait_until(fn -> Process.info(pid, :message_queue_len) == {:message_queue_len, 2} end)
+
+      assert :ok = Legion.cancel(pid, second_ref)
+      assert {:cancel, :cancelled} = Task.await(second)
+      refute Task.yield(first, 0)
+      refute_received {:llm_request, _request, _messages}
+
+      assert :ok = Legion.cancel(pid, first_ref)
+      assert {:cancel, :cancelled} = Task.await(first)
+      assert {:ok, "third"} = Task.await(third)
+
+      assert_receive {:llm_request, _request, messages}, 1_000
+      refute Enum.any?(messages, &(&1[:content] == "second"))
+    end
+
+    test "drops a waiting call while the running one runs code" do
+      script_llm([llm_eval_continue_response("HangingTool.hang()")])
+      pid = start_agent(HangingAgent, vault: [test_pid: self()])
+      [running_ref, waiting_ref] = [make_ref(), make_ref()]
+
+      running = async_call(pid, "hang", running_ref)
+      assert_receive {:tool_process, _eval}, 1_000
+      waiting = async_call(pid, "later", waiting_ref)
+      wait_until(fn -> Process.info(pid, :message_queue_len) == {:message_queue_len, 1} end)
+
+      assert :ok = Legion.cancel(pid, waiting_ref)
+      assert {:cancel, :cancelled} = Task.await(waiting)
+      refute Task.yield(running, 0)
+
+      assert :ok = Legion.cancel(pid, running_ref)
+      assert {:cancel, :cancelled} = Task.await(running)
+    end
+
+    test "returns {:error, :not_found} for a ref no request has" do
+      pid = start_agent(MathAgent)
+
+      assert {:error, :not_found} = Legion.cancel(pid, make_ref())
+    end
+
+    test "a call keeps taking a timeout as its third argument" do
+      script_llm([llm_response("ok")])
+      pid = start_agent(MathAgent)
+
+      assert {:ok, "ok"} = Legion.call(pid, "hi", 5_000)
+      assert_raise ArgumentError, fn -> Legion.call(pid, "hi", bogus: true) end
     end
   end
 
@@ -1390,6 +1992,20 @@ defmodule Legion.AgentServerTest do
 
       assert_receive {:DOWN, ^reference, :process, ^pid, :normal}, 1_000
       assert System.monotonic_time(:millisecond) - called_at >= 100
+    end
+
+    test "a turn that outlasts the timeout keeps the agent, which waits again from its end" do
+      hold_llm("done")
+      pid = start_agent(MathAgent, idle_timeout: 50)
+      reference = Process.monitor(pid)
+
+      call = Task.async(fn -> Legion.call(pid, "slow") end)
+      assert_receive {:turn_started, llm_task}
+      refute_receive {:DOWN, ^reference, :process, ^pid, _reason}, 150
+
+      send(llm_task, :finish)
+      assert {:ok, "done"} = Task.await(call)
+      assert_receive {:DOWN, ^reference, :process, ^pid, :normal}, 1_000
     end
 
     test "a stray :timeout message does not stop an agent without one" do

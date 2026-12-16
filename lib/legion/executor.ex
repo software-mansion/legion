@@ -9,6 +9,8 @@ defmodule Legion.Executor do
   context across turns.
   """
 
+  require Legion.Cancellation, as: Cancellation
+
   alias Legion.{Eval, OpenTelemetry, Telemetry}
   alias Legion.Sandbox.Runner
 
@@ -39,6 +41,15 @@ defmodule Legion.Executor do
     eval_result: "user",
     error: "user"
   }
+
+  # The `:error` message that ends a turn `Legion.cancel/2` cut off. Without
+  # it the conversation could end on the user's message, which
+  # `Legion.resume/2` would run again.
+  @request_cancelled "This request was cancelled before it finished. " <>
+                       "Do not continue it unless you are asked again."
+  @code_cancelled "The code above was stopped before it finished, because the request was " <>
+                    "cancelled. What it already did stands; its variables were discarded " <>
+                    "and do not exist. Do not run it again unless you are asked."
 
   @doc """
   Builds a conversation message stamped with its `:type` and creation time
@@ -134,12 +145,17 @@ defmodule Legion.Executor do
   and retry counters, while `:completing` finishes without another LLM request.
   Pass `:nonexistent` (the default) to start a new loop. `:turn_usage` is the turn's combined
   usage: one map per LLM request, in order, holding the tokens the response reported and
-  `"evals" => 1` when the request's action ran code. Each map's `"message_index"` is the
-  position in the returned `messages` of the assistant message it produced, or `nil` when the
-  response had no usable object.
+  `"evals" => 1` when the request's action asked to run code, even code the eval guard refused
+  or a cancel stopped before it started. Each map's `"message_index"` is the position in the
+  returned `messages` of the assistant message it produced, or `nil` when the response had no
+  usable object or a cancel dropped its message before its code started.
 
   Returns `{:ok, result, messages, bindings, turn_usage}` or
-  `{:cancel, reason, messages, bindings, turn_usage}`.
+  `{:cancel, reason, messages, bindings, turn_usage}`. A turn `Legion.cancel/2` cut off
+  returns `{:cancel, :cancelled, ...}` with the steps it finished, the assistant message
+  whose code it stopped if that code had started, and an `:error` message telling the model what
+  the cut left behind; an LLM request it cut off adds a usage map with `"estimated" => true`,
+  `"message_index" => nil` and an input estimate as `"input_tokens"` and `"total_tokens"`.
   """
   def run(agent_module, messages, config, bindings \\ [], executor_state \\ :nonexistent) do
     config = Map.merge(@default_config, config)
@@ -177,9 +193,17 @@ defmodule Legion.Executor do
         call_llm(agent_module, messages, config, iteration, turn_usage)
       rescue
         error -> {:error, error, turn_usage}
+      catch
+        :throw, signal when Cancellation.signal?(signal) ->
+          {:cancelled, turn_usage ++ [estimated_usage(messages)]}
       end
 
     case llm_result do
+      {:cancelled, turn_usage} ->
+        messages = messages ++ [message(:error, @request_cancelled)]
+        result = {:cancel, :cancelled, messages, bindings, turn_usage}
+        {result, iteration_stop(nil, result)}
+
       {:ok, action, messages, turn_usage} ->
         case validate_action_type(agent_module, action) do
           :ok ->
@@ -195,7 +219,7 @@ defmodule Legion.Executor do
                 turn_usage
               )
 
-            {result, %{action: action["action"]}}
+            {result, iteration_stop(action["action"], result)}
 
           {:error, reason} ->
             result =
@@ -210,7 +234,7 @@ defmodule Legion.Executor do
                 turn_usage
               )
 
-            {result, %{action: nil}}
+            {result, iteration_stop(nil, result)}
         end
 
       {:error, reason, turn_usage} ->
@@ -226,9 +250,14 @@ defmodule Legion.Executor do
             turn_usage
           )
 
-        {result, %{action: nil}}
+        {result, iteration_stop(nil, result)}
     end
   end
+
+  defp iteration_stop(action, {:cancel, :cancelled, _messages, _bindings, _turn_usage}),
+    do: %{action: action, status: :cancel}
+
+  defp iteration_stop(action, _result), do: %{action: action}
 
   defp call_llm(agent_module, messages, config, iteration, turn_usage) do
     message_count = length(messages)
@@ -242,21 +271,47 @@ defmodule Legion.Executor do
         iteration: iteration
       },
       fn ->
-        case ReqLLM.generate_object(
-               config.model,
-               messages,
-               action_schema(agent_module, config),
-               telemetry: telemetry_opts()
-             ) do
+        case request_action(agent_module, messages, config) do
           {:ok, response} ->
             handle_llm_response(response, messages, message_count, turn_usage)
 
           {:error, reason} ->
             {{:error, "LLM request failed: #{inspect(reason)}", turn_usage}, %{error: reason}}
         end
-      end
+      end,
+      %{error: :cancelled}
     )
   end
+
+  defp request_action(agent_module, messages, config) do
+    schema = action_schema(agent_module, config)
+    telemetry = telemetry_opts()
+
+    Cancellation.run(fn ->
+      ReqLLM.generate_object(config.model, messages, schema, telemetry: telemetry)
+    end)
+  end
+
+  # A request a cancel cut off reports no usage, though the provider may bill
+  # its input: estimated at four bytes a token, so `:max_tokens` counts it.
+  defp estimated_usage(messages) do
+    tokens = div(Enum.sum_by(messages, &content_bytes(&1[:content])) + 3, 4)
+
+    %{
+      "at" => System.system_time(:millisecond),
+      "input_tokens" => tokens,
+      "total_tokens" => tokens,
+      "message_index" => nil,
+      "estimated" => true
+    }
+  end
+
+  defp content_bytes(content) when is_binary(content), do: byte_size(content)
+  defp content_bytes(parts) when is_list(parts), do: Enum.sum_by(parts, &part_bytes/1)
+  defp content_bytes(_content), do: 0
+
+  defp part_bytes(%{text: text}) when is_binary(text), do: byte_size(text)
+  defp part_bytes(_part), do: 0
 
   @doc false
   # The `:telemetry` option for Legion's ReqLLM calls. A per-call option
@@ -386,7 +441,18 @@ defmodule Legion.Executor do
     # counts. Set before the run so a failed evaluation counts too.
     turn_usage = List.update_at(turn_usage, -1, &Map.put(&1, "evals", 1))
 
-    case Eval.run(agent, code, config, bindings) do
+    case run_code(agent, code, config, bindings) do
+      # Nothing ran, so the step goes as if its LLM request had been cut off;
+      # that request still counts, pointing at no message.
+      :cancelled_before_start ->
+        turn_usage = List.update_at(turn_usage, -1, &Map.put(&1, "message_index", nil))
+        messages = List.delete_at(messages, -1) ++ [message(:error, @request_cancelled)]
+        {:cancel, :cancelled, messages, bindings, turn_usage}
+
+      :cancelled ->
+        messages = messages ++ [message(:error, @code_cancelled)]
+        {:cancel, :cancelled, messages, bindings, turn_usage}
+
       {:ok, {result, new_bindings}} ->
         new_bindings = if config.binding_scope == :iteration, do: [], else: new_bindings
 
@@ -423,6 +489,16 @@ defmodule Legion.Executor do
         bindings,
         turn_usage
       )
+
+  # A custom sandbox's catch-all can swallow the cancel signal once the code
+  # started; the cancel holds all the same.
+  defp run_code(agent, code, config, bindings) do
+    result = Eval.run(agent, code, config, bindings)
+    if Cancellation.cancelled?(), do: :cancelled, else: result
+  catch
+    :throw, signal when Cancellation.unstarted?(signal) -> :cancelled_before_start
+    :throw, signal when Cancellation.signal?(signal) -> :cancelled
+  end
 
   defp handle_execution_error(
          agent_module,
