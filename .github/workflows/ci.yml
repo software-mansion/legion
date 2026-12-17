@@ -66,5 +66,12 @@ jobs:
           key: ${{ runner.os }}-mix-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-${{ hashFiles('mix.lock') }}
           restore-keys: ${{ runner.os }}-mix-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-
       - run: mix deps.get
-      - run: mix kettlecorn.install
+      # On this runner mix kettlecorn.install reports no CA certificates (its installer turns any
+      # :public_key.cacerts_get/0 error into that message), so curl fetches the archive; the
+      # install still checks it against the SHA-256 pinned in the kettlecorn package.
+      - run: |
+          version=$(sed -nE 's/^  "kettlecorn": \{:hex, :kettlecorn, "([^"]+)".*/\1/p' mix.lock)
+          curl --fail --location --silent --show-error --output "$RUNNER_TEMP/kettlecorn-runtime.tar.gz" \
+            "https://github.com/mjrusso/kettlecorn/releases/download/v$version/kettlecorn-runtime-$version-$(uname -m)-linux.tar.gz"
+      - run: mix kettlecorn.install --archive "$RUNNER_TEMP/kettlecorn-runtime.tar.gz"
       - run: mix test --only kettlecorn
