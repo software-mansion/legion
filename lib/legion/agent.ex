@@ -50,8 +50,9 @@ defmodule Legion.Agent do
       - `sandbox` - a `Legion.Sandbox` module that validates and evaluates the
         code the agent writes. `Legion.Sandbox.Lua` (the default) evaluates Lua
         in a pure-Elixir VM where only bridged tool functions can reach the
-        host; `Legion.Sandbox.Elixir` evaluates Elixir behind an AST allowlist
-        (default: `Legion.Sandbox.Lua`)
+        host; `Legion.Sandbox.Elixir` evaluates Elixir behind an AST allowlist;
+        `Legion.Sandbox.Kettlecorn` (experimental) evaluates Elixir in a
+        WebAssembly VM (default: `Legion.Sandbox.Lua`)
       - `max_iterations` - max successful execution steps per turn (default: `10`)
       - `max_retries` - max consecutive failures before giving up (default: `3`)
       - `sandbox_timeout` - timeout in ms for code execution, including any wait
@@ -78,8 +79,9 @@ defmodule Legion.Agent do
         system (default: `:low`)
       - `sandbox_max_tool_calls` - how many tool calls one evaluation may
         make. Calls past it raise an error in the code instead of reaching
-        the tool. Enforced by `Legion.Sandbox.Lua` only: in
-        `Legion.Sandbox.Elixir` tools are plain function calls. Set
+        the tool. Enforced by `Legion.Sandbox.Lua` and
+        `Legion.Sandbox.Kettlecorn`: in `Legion.Sandbox.Elixir` tools are
+        plain function calls. Set
         `:infinity` to disable (default: `1_000`)
       - `binding_scope` - how long variable bindings from code execution live
         (default: `:turn`):

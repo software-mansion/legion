@@ -151,6 +151,27 @@ defmodule Legion.Sandbox.Runner do
   @doc false
   def limit_error(reason), do: @limit_error <> reason
 
+  @tool_calls_key {__MODULE__, :tool_calls}
+
+  @doc false
+  # Counts one tool call against `max_tool_calls`. Sandboxes call it from the
+  # evaluating process, which `run/3` spawns for one execution alone, so its
+  # dictionary counts that execution's calls.
+  def count_tool_call(:infinity), do: :ok
+
+  def count_tool_call(max_tool_calls) do
+    count = Process.get(@tool_calls_key, 0) + 1
+
+    if count > max_tool_calls do
+      {:error,
+       "this execution reached its limit of #{max_tool_calls} tool calls; narrow the query, " <>
+         "pass a list to a function that takes one, or split the work across executions"}
+    else
+      Process.put(@tool_calls_key, count)
+      :ok
+    end
+  end
+
   @doc false
   # What kind of failure an eval error from `run/5` is, for telemetry.
   def error_kind(:timeout), do: :timeout

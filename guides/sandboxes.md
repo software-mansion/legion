@@ -1,9 +1,10 @@
 # Sandboxes
 
 Legion runs model-written code in `Legion.Sandbox.Lua` by default - no
-configuration needed. `Legion.Sandbox.Elixir` also ships as an opt-in, and
-custom sandboxes implement the `Legion.Sandbox` behaviour. To opt in, set the
-`sandbox` config key:
+configuration needed. `Legion.Sandbox.Elixir` also ships as an opt-in,
+[`Legion.Sandbox.Kettlecorn`](#kettlecorn-experimental) as an experimental
+one, and custom sandboxes implement the `Legion.Sandbox` behaviour. To opt
+in, set the `sandbox` config key:
 
 ```elixir
 # globally
@@ -102,15 +103,15 @@ patterns:
 
 ## Performance and limits
 
-Both sandboxes run under `Legion.Sandbox.Runner` with the same limits:
+All three sandboxes run under `Legion.Sandbox.Runner` with the same limits:
 `sandbox_timeout`, `sandbox_max_heap` (off-heap binaries included),
 `sandbox_max_reductions` and `sandbox_priority`.
 
-The Lua sandbox also caps the tool calls one evaluation makes with
-`sandbox_max_tool_calls`, 1,000 by default. Calls past it raise an error
-the model reads, asking it to narrow the query, pass a list to a function
-that takes one, or split the work. The Elixir sandbox calls tools as plain
-functions, so nothing counts them there.
+The Lua and Kettlecorn sandboxes also cap the tool calls one evaluation
+makes with `sandbox_max_tool_calls`, 1,000 by default. Calls past it raise
+an error the model reads, asking it to narrow the query, pass a list to a
+function that takes one, or split the work. The Elixir sandbox calls tools
+as plain functions, so nothing counts them there.
 
 Across agents, the node runs at most `max_concurrent_evaluations`
 evaluations at once, one per scheduler by default, and at most
@@ -132,7 +133,7 @@ results larger than half of `sandbox_max_heap` (256 MiB at most) and raise a
 catchable "resulting string too large" error instead of hitting the heap
 kill. Other string functions are bounded only by the runner.
 
-## What neither sandbox gives you
+## What the Lua and Elixir sandboxes don't give you
 
 Both run inside your application's VM. Tool code runs with full host
 privileges, scheduler time is shared, and memory use is bounded only by the
@@ -140,12 +141,59 @@ runner limits. The Lua sandbox closes language-level escapes; it doesn't
 limit what your tools can do. `AgentTool`, HTTP tools and database tools are
 as dangerous as what they expose.
 
-Full isolation requires a separate BEAM node, which gives up the direct
-access to your application that makes Legion tools useful.
+Full isolation requires a separate BEAM, which is what
+`Legion.Sandbox.Kettlecorn` gives the code. Its tools still run in your
+application with full privileges, so they stay as dangerous as what they
+expose.
+
+## Kettlecorn (experimental)
+
+`Legion.Sandbox.Kettlecorn` runs Elixir in
+[Kettlecorn](https://hexdocs.pm/kettlecorn): OTP and Elixir compiled to
+WebAssembly and run by Wasmtime in a separate OS process. Nothing checks the
+code. The VM has no network, no OS processes and a read-only private file
+system, so generated code gets the whole language and reaches your
+application only through your tools.
+
+It needs Elixir 1.20, the optional dependency and its native runtime, which
+exists for Linux (x86_64, ARM64) and Apple silicon:
+
+```elixir
+{:kettlecorn, "~> 0.5"}
+```
+
+```sh
+mix deps.get
+mix kettlecorn.install
+```
+
+Then set `sandbox: Legion.Sandbox.Kettlecorn`, and ship the runtime with
+your release (see Kettlecorn's deployment docs). How it differs from the
+other two:
+
+- **A fresh VM per execution.** Every execution boots its own VM and stops
+  it afterwards, so it pays the boot time on every run, and no two
+  executions share a VM. Variables carry over, functions included; modules,
+  processes and ETS tables don't.
+- **Tools run outside the VM.** As in Lua, a call runs the tool in the
+  evaluating process on the host. Arguments arrive with structs flattened to
+  maps and module names the agent doesn't list as strings. Results keep
+  their structs; functions, pids and references in them arrive as `nil`.
+- **Limits reach into the VM.** `sandbox_timeout` also caps the VM's
+  lifetime, `sandbox_max_heap` its memory and `sandbox_max_reductions` the
+  reductions the code spends in it. `sandbox_priority` affects only the host
+  side, since the VM is its own OS process.
+
+Kettlecorn is young and turns on a Wasmtime feature that Wasmtime still
+ships switched off, and its authors warn that bugs may compromise
+isolation. Treat it as a stronger boundary than the Elixir sandbox's
+allowlist, not yet as an audited one.
 
 ## Choosing a sandbox
 
 Use `Legion.Sandbox.Elixir` when you trust the model and need rich data
 manipulation. Use `Legion.Sandbox.Lua` when the code is less trusted or the
 tool surface is small and well-defined, and write its tools to accept string
-keys and return no tuples.
+keys and return no tuples. Try `Legion.Sandbox.Kettlecorn` when the code is
+less trusted but needs Elixir, and you can afford a VM boot per execution
+and an experimental dependency.

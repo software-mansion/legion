@@ -94,6 +94,8 @@ defmodule Legion.MixProject do
       {:anubis_mcp, "~> 2.0", optional: true},
       {:plug, "~> 1.18", optional: true},
       {:opentelemetry_api, "~> 1.4", optional: true},
+      # Legion.Sandbox.Kettlecorn; needs Elixir 1.20 and `mix kettlecorn.install`
+      {:kettlecorn, "~> 0.5", optional: true},
 
       # Test and Dev
       {:ex_doc, ">= 0.0.0", only: :dev, runtime: false},

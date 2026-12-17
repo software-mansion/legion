@@ -35,3 +35,43 @@ jobs:
           restore-keys: ${{ runner.os }}-mix-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-
       - run: mix deps.get
       - run: mix ci
+
+  kettlecorn:
+    name: Kettlecorn sandbox
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        id: beam
+        with:
+          elixir-version: "1.20.5"
+          otp-version: "29.1.2"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            _build
+          key: ${{ runner.os }}-mix-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-${{ hashFiles('mix.lock') }}
+          restore-keys: ${{ runner.os }}-mix-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-
+      - run: mix deps.get
+      # On this runner mix kettlecorn.install reports no CA certificates (its installer turns any
+      # :public_key.cacerts_get/0 error into that message), so curl fetches the archive; the
+      # install still checks it against the SHA-256 pinned in the kettlecorn package.
+      - run: |
+          version=$(sed -nE 's/^  "kettlecorn": \{:hex, :kettlecorn, "([^"]+)".*/\1/p' mix.lock)
+          curl --fail --location --silent --show-error --output "$RUNNER_TEMP/kettlecorn-runtime.tar.gz" \
+            "https://github.com/mjrusso/kettlecorn/releases/download/v$version/kettlecorn-runtime-$version-$(uname -m)-linux.tar.gz"
+      - run: mix kettlecorn.install --archive "$RUNNER_TEMP/kettlecorn-runtime.tar.gz"
+      - run: mix test --only kettlecorn

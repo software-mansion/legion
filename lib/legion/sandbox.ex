@@ -17,12 +17,15 @@ defmodule Legion.Sandbox do
       checking. Powerful (tools are plain Elixir calls) but the allowlist is a
       blocklist-shaped problem: new RCE vectors in the huge Elixir surface are
       found regularly.
+    - `Legion.Sandbox.Kettlecorn` (experimental, optional dependency) -
+      evaluates Elixir in a WebAssembly VM in a separate OS process, with no
+      code check: the VM is the boundary.
 
   Select per agent (or globally) with the `:sandbox` config key:
 
       def config, do: %{sandbox: Legion.Sandbox.Elixir}
 
-  Both built-ins evaluate inside `Legion.Sandbox.Runner`, which enforces the
+  The built-ins evaluate inside `Legion.Sandbox.Runner`, which enforces the
   timeout, memory, and CPU limits regardless of language, and takes one of
   the node's evaluation slots (see `Legion.EvaluationSlots`). Nothing above
   `c:execute/5` enforces them, so a custom sandbox should wrap its evaluation
@@ -31,15 +34,16 @@ defmodule Legion.Sandbox do
 
   `limits` also carry `:max_tool_calls`, how many tool calls one evaluation
   may make. Only the sandbox sees its code reach a tool, so counting them is
-  its own job: `Legion.Sandbox.Lua` does it in its bridge to the tools.
-  `Legion.Sandbox.Elixir` has no such bridge, since its code calls tools as
-  plain functions, and leaves them uncounted.
+  its own job: `Legion.Sandbox.Lua` and `Legion.Sandbox.Kettlecorn` do it in
+  their bridges to the tools. `Legion.Sandbox.Elixir` has no such bridge,
+  since its code calls tools as plain functions, and leaves them uncounted.
 
   ## Bindings
 
   `bindings` is an opaque, serialisable term owned by the sandbox: a keyword
   list for `Legion.Sandbox.Elixir`, a list of `{name, value}` pairs of user
-  globals for `Legion.Sandbox.Lua`.
+  globals for `Legion.Sandbox.Lua`, and `{names, encoded}` for
+  `Legion.Sandbox.Kettlecorn`, where `encoded` is bytes only its VM decodes.
   `[]` always means "fresh state". The executor threads it between
   executions and persists it in checkpoints without inspecting it beyond
   `c:binding_names/1`.

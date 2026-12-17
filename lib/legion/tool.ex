@@ -131,6 +131,36 @@ defmodule Legion.Tool do
 
   def __on_definition__(_env, _kind, _name, _args, _guards, _body), do: :ok
 
+  # Defined by `use Legion.Tool`, not part of a tool's callable surface.
+  @meta_functions [
+    description: 0,
+    description: 1,
+    summary: 0,
+    extra_allowed_modules: 0,
+    mcp?: 0
+  ]
+
+  @doc false
+  # What sandboxed code may call on a listed module, as a map of function name
+  # to arities: a `use Legion.Tool` module's public functions minus the ones
+  # `use` defines. Other modules, such as sub-agents, expose none.
+  def callable_functions(module) do
+    Code.ensure_loaded!(module)
+
+    behaviours =
+      module.module_info(:attributes)
+      |> Keyword.get_values(:behaviour)
+      |> List.flatten()
+
+    if __MODULE__ in behaviours do
+      module.__info__(:functions)
+      |> Kernel.--(@meta_functions)
+      |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+    else
+      %{}
+    end
+  end
+
   @doc false
   # The one-line summary of any module listed as a tool, whether or not it
   # `use`s Legion.Tool: the first sentence of its moduledoc, else of a

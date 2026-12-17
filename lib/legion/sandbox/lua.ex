@@ -45,6 +45,7 @@ defmodule Legion.Sandbox.Lua do
   @behaviour Legion.Sandbox
 
   alias Legion.Sandbox.Runner
+  alias Legion.Tool
   alias Lua.VM.Limits
   alias Lua.VM.State
 
@@ -57,19 +58,9 @@ defmodule Legion.Sandbox.Lua do
   @max_code_size 64 * 1024
 
   @default_max_tool_calls 1_000
-  @tool_calls_key {__MODULE__, :tool_calls}
 
   @doc false
   def default_max_tool_calls, do: @default_max_tool_calls
-
-  # Defined by `use Legion.Tool`, not part of a tool's callable surface.
-  @tool_meta_functions [
-    description: 0,
-    description: 1,
-    summary: 0,
-    extra_allowed_modules: 0,
-    mcp?: 0
-  ]
 
   @module_key "__module"
 
@@ -229,7 +220,7 @@ defmodule Legion.Sandbox.Lua do
         # bridge resolves marked tables back to their module atom.
         lua = Lua.set!(lua, [short_name, @module_key], Atom.to_string(tool))
 
-        for {name, arities} <- callable_functions(tool), reduce: lua do
+        for {name, arities} <- Tool.callable_functions(tool), reduce: lua do
           lua ->
             Lua.set!(
               lua,
@@ -238,27 +229,6 @@ defmodule Legion.Sandbox.Lua do
             )
         end
     end
-  end
-
-  defp callable_functions(tool) do
-    Code.ensure_loaded!(tool)
-
-    if legion_tool?(tool) do
-      tool.__info__(:functions)
-      |> Kernel.--(@tool_meta_functions)
-      |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
-    else
-      %{}
-    end
-  end
-
-  defp legion_tool?(module) do
-    behaviours =
-      module.module_info(:attributes)
-      |> Keyword.get_values(:behaviour)
-      |> List.flatten()
-
-    Legion.Tool in behaviours
   end
 
   defp bridge(tool, short_name, name, arities, module_refs, max_tool_calls) do
@@ -287,22 +257,10 @@ defmodule Legion.Sandbox.Lua do
     end
   end
 
-  # The bridge runs in the evaluating process, which `Legion.Sandbox.Runner`
-  # spawns for this execution alone, so its dictionary counts this
-  # execution's calls.
-  defp count_tool_call!(_short_name, _name, :infinity), do: :ok
-
   defp count_tool_call!(short_name, name, max_tool_calls) do
-    count = Process.get(@tool_calls_key, 0) + 1
-
-    if count > max_tool_calls do
-      raise Lua.RuntimeException,
-            "#{short_name}.#{name}: this execution reached its limit of #{max_tool_calls} " <>
-              "tool calls; narrow the query, pass a list to a function that takes one, " <>
-              "or split the work across executions"
+    with {:error, message} <- Runner.count_tool_call(max_tool_calls) do
+      raise Lua.RuntimeException, "#{short_name}.#{name}: #{message}"
     end
-
-    Process.put(@tool_calls_key, count)
   end
 
   defp global_names(lua), do: Map.keys(State.globals(lua.state))
