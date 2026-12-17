@@ -1,0 +1,5 @@
+- Your code runs as Elixir in an isolated VM with the whole standard library, `defmodule`, `spawn`, `send` and `receive` included. It has no network, no OS processes and a read-only file system.
+- Every execution starts a fresh VM. Variables persist between executions, functions held in them included; modules, processes and ETS tables do not, so define a module again in every execution that uses it.
+- The value of the last expression is the result. `IO` output is discarded - return values instead of printing them.
+- Tools run outside the VM. Arguments cross as data: structs arrive as plain maps, and a module that is not listed here arrives as its name in a string. Results keep their structs; functions, pids and references in them arrive as `nil`.
+- The result you read back is decoded outside the VM: structs show as `#Kettlecorn.Struct<Module %{...}>` and atoms the host doesn't know as `{:unknown_atom, "name"}`. That is only how they display; inside the VM they are ordinary structs and atoms.

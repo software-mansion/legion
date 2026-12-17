@@ -13,6 +13,7 @@
 
 ### Other changes
 
+- **Experimental `Legion.Sandbox.Kettlecorn`** runs Elixir in a fresh WebAssembly VM per execution, with the VM instead of a code check as the boundary; needs Elixir 1.20, `{:kettlecorn, "~> 0.5"}` and `mix kettlecorn.install`, see the [Sandboxes guide](https://hexdocs.pm/legion/sandboxes.html#kettlecorn-experimental)
 - `Legion.Telemetry.attach_default_logger/1` no longer crashes and detaches on an agent whose `model` is a `{provider, model, options}` tuple, and logs only its provider and model
 
 ## v0.7.0 - 2026-11-17

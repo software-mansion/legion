@@ -42,4 +42,6 @@ Ecto.Migrator.up(
 
 Ecto.Adapters.SQL.Sandbox.mode(Legion.Test.Support.SandboxRepo, :manual)
 
-ExUnit.start(exclude: [:integration])
+# :kettlecorn tests need Elixir 1.20 and `mix kettlecorn.install`; run them
+# with `mix test --only kettlecorn`.
+ExUnit.start(exclude: [:integration, :kettlecorn])
